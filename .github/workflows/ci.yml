@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: uv sync --python ${{ matrix.python }}
+      - name: Test
+        run: uv run --python ${{ matrix.python }} pytest -q
+      - name: CLI smoke test
+        shell: bash
+        run: |
+          export CLAUDE_CRON_HOME="$RUNNER_TEMP/cc-home"
+          uv run claude-cron status --json
+          uv run claude-cron add --group ci --name hello --cron "0 9 * * *" --tz UTC --prompt "Say hello." --upsert
+          uv run claude-cron status --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['jobs'][0]['ref']=='ci/hello'; assert 'prompt' not in d['jobs'][0]"
