@@ -1,5 +1,9 @@
 # claude-cron
 
+[![claude-cron: a cron job firing, its prompt landing in a Claude Code session, no expiry](docs/media/claude-cron.gif)](docs/media/claude-cron.mp4)
+
+[Watch the 45 second overview](docs/media/claude-cron.mp4) (MP4, 1080p)
+
 Scheduled prompts for Claude Code sessions. claude-cron is an MCP server for Claude Code: you give it a cron
 expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your session as a message, the
 way a teammate's message would.
