@@ -3,7 +3,7 @@
     python proc_engine.py HOME GROUPS CLOCK_FILE OUT_FILE NAME
 
 Delivers by appending one JSON line per message to OUT_FILE, reads the time from CLOCK_FILE, prints "ready" once
-started, and runs until its stdin closes (or it is killed).
+started (with its pid), and runs until its stdin closes (or it is killed).
 """
 
 import json
@@ -40,7 +40,7 @@ def main():
                      private_group=f"session-{name}", env_groups=[g for g in groups.split(",") if g])
     eng = Engine(store, FileTransport(out), ident, store.clock, tick=0.05, grace=300, retry=0.1)
     eng.start(thread=True)
-    print("ready", flush=True)
+    print(f"ready {os.getpid()}", flush=True)  # on Windows a venv's python.exe is a launcher with its own pid
     sys.stdin.read()
     eng.stop()
 

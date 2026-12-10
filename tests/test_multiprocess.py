@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -41,6 +42,7 @@ class Procs:
         self.clock = tmp / "clock.txt"
         self.out = tmp / "out.jsonl"
         self.procs: dict[str, subprocess.Popen] = {}
+        self.pids: dict[str, int] = {}  # the engines' own pids (not a Windows venv launcher's)
         set_clock(self.clock, at(8, 59, 30))
         self.store = Store(self.home, FileClock(self.clock))
 
@@ -48,9 +50,16 @@ class Procs:
         env = {**os.environ, "PYTHONPATH": str(HERE)}
         p = subprocess.Popen([sys.executable, str(HELPER), str(self.home), groups, str(self.clock), str(self.out), name],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
-        assert p.stdout.readline().strip() == "ready"
+        word, pid = p.stdout.readline().split()
+        assert word == "ready"
         self.procs[name] = p
+        self.pids[name] = int(pid)
         return p
+
+    def kill(self, name: str) -> None:
+        """Kill the engine itself, no cleanup (TerminateProcess on Windows)."""
+        os.kill(self.pids[name], getattr(signal, "SIGKILL", signal.SIGTERM))
+        self.procs[name].wait(10)
 
     def lines(self) -> list[dict]:
         if not self.out.exists():
@@ -94,16 +103,17 @@ def every_minute(store, group, name="tick"):
 
 def test_lock_is_exclusive_across_processes(tmp_path):
     path = tmp_path / "x.lock"
-    code = ("import sys; from claude_cron.locks import FileLock; l = FileLock(sys.argv[1]); "
-            "print('locked' if l.try_acquire() else 'busy', flush=True); sys.stdin.read()")
+    code = ("import os, sys; from claude_cron.locks import FileLock; l = FileLock(sys.argv[1]); "
+            "print('locked' if l.try_acquire() else 'busy', os.getpid(), flush=True); sys.stdin.read()")
     child = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True)
     try:
-        assert child.stdout.readline().strip() == "locked"
+        word, pid = child.stdout.readline().split()
+        assert word == "locked"
         mine = FileLock(path)
         assert not mine.try_acquire()
-        child.kill()  # the OS frees it, even on a crash
-        child.wait(5)
+        os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))  # the OS frees it, even on a crash
+        child.wait(10)
         end = time.monotonic() + 5
         while not mine.try_acquire() and time.monotonic() < end:
             time.sleep(0.05)
@@ -139,28 +149,27 @@ def test_simultaneous_subscribers_fire_each_occurrence_once(procs):
 def test_independent_groups_fire_separately(procs):
     every_minute(procs.store, "g1", "one")
     every_minute(procs.store, "g2", "two")
-    a = procs.spawn("a", "g1")
-    b = procs.spawn("b", "g2")
+    procs.spawn("a", "g1")
+    procs.spawn("b", "g2")
     set_clock(procs.clock, at(9, 0, 1))
     got = procs.wait_lines(2)
     by_pid = {x["pid"]: x["head"] for x in got}
     assert len(got) == 2
-    assert "g1/one" in by_pid[a.pid] and "g2/two" in by_pid[b.pid]
+    assert "g1/one" in by_pid[procs.pids["a"]] and "g2/two" in by_pid[procs.pids["b"]]
 
 
 def test_failover_after_the_owner_is_killed(procs):
     every_minute(procs.store, "shared")
-    a = procs.spawn("a", "shared")
-    b = procs.spawn("b", "shared")
+    procs.spawn("a", "shared")
+    procs.spawn("b", "shared")
     set_clock(procs.clock, at(9, 0, 1))
     first = procs.wait_lines(1)
     assert len(first) == 1
-    owner_pid = first[0]["pid"]
-    victim, survivor = (a, b) if owner_pid == a.pid else (b, a)
-    victim.kill()
-    victim.wait(5)
+    victim, survivor = ("a", "b") if first[0]["pid"] == procs.pids["a"] else ("b", "a")
+    assert first[0]["pid"] == procs.pids[victim]
+    procs.kill(victim)
     set_clock(procs.clock, at(9, 1, 1))
     got = procs.wait_lines(2)
     assert len(got) == 2, got
-    assert got[1]["pid"] == survivor.pid
+    assert got[1]["pid"] == procs.pids[survivor]
     assert len({x["head"] for x in got}) == 2
