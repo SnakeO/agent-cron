@@ -4,6 +4,7 @@
     agent-cron status [--json] [--prompts]  read-only snapshot (schema "agent-cron.status/1")
     agent-cron list [--group G] [--json]
     agent-cron history [JOB] [--group G] [--limit N] [--json]
+    agent-cron revisions JOB [--prompts] [--limit N] [--json]   a job's version history, newest first
     agent-cron add --group G --name N (--cron EXPR | --at TIME) [--prompt TEXT | --prompt-file F | --prompt-stdin]
                    [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
     agent-cron remove|pause|resume JOB      (JOB: id or group/name)
@@ -14,13 +15,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from . import __version__, paths, schedule, status
 from .clock import SystemClock
+from .engine import AGY_SESSION_ENV, SESSION_ENV
 from .schedule import ScheduleError
-from .store import Store, StoreError
+from .store import NotFound, Store, StoreError
 
 
 def _print_json(obj) -> None:
@@ -94,6 +97,67 @@ def cmd_history(a) -> int:
     return 0
 
 
+def _actor() -> dict:
+    """Who changes a job from the command line, as its version history records it: the calling agent session,
+    when there is one in the environment."""
+    session = (os.environ.get(SESSION_ENV) or os.environ.get(AGY_SESSION_ENV) or "").strip() or None
+    return {"via": "cli", "instance": None, "session": session, "transport": None}
+
+
+def _when(text: str | None) -> str:
+    return f"{text[:10]} {text[11:16]} UTC" if text else "time not recorded"
+
+
+def _who(by: dict | None) -> str:
+    if not by:
+        return ""
+    parts = [by.get("via") or "?"]
+    if by.get("session"):
+        parts.append(f"session {by['session']}")
+    if by.get("transport"):
+        parts.append(f"({by['transport']})")
+    return "  by " + " ".join(parts)
+
+
+def _text_revisions(out: dict) -> str:
+    job = out["job"]
+    state = f"now revision {job['revision']}" if job["exists"] else "removed"
+    lines = [f"[{job['id']}] {job['ref']}  {state}  ({out['total']} entr{'y' if out['total'] == 1 else 'ies'}, "
+             f"newest first)"]
+    for e in out["revisions"]:
+        if e["action"] == "unrecorded":
+            first, last = e["revisions"]
+            span = f"rev {first}" if first == last else f"rev {first}-{last}"
+            lines.append(f"  {span:<9}{e['history_note']}")
+            continue
+        head = f"  rev {e['revision']:<5}{e['action']:<9}{_when(e['changed_at'])}{_who(e['changed_by'])}"
+        if e.get("changed"):
+            head += f"  changed: {', '.join(e['changed'])}"
+        lines.append(head)
+        if "schedule" in e:
+            lines.append(f"           {e['schedule']}  {'on' if e['enabled'] else 'paused'}  catchup {e['catchup']}")
+        if e.get("history_note"):
+            lines.append(f"           {e['history_note']}")
+        if e.get("prompt_diff"):
+            lines += ["           " + ln for ln in e["prompt_diff"].splitlines()]
+        elif "prompt" in e and e.get("compared_with") is None:
+            lines += ["           | " + ln for ln in e["prompt"].splitlines()]
+    return "\n".join(lines)
+
+
+def cmd_revisions(a) -> int:
+    store = _ro_store_or_none()
+    if store is None:
+        raise NotFound(f"no job {a.job!r}: there is no agent-cron store yet")
+    found = store.find_history(a.job)
+    out = store.job_revisions(found["id"], limit=a.limit, include_prompts=a.prompts)
+    if a.json:
+        _print_json(out)
+    else:
+        print(_text_revisions(out))
+    return 0
+
+
 def _read_prompt(a) -> str:
     given = [x for x in (a.prompt is not None, a.prompt_file is not None, a.prompt_stdin) if x]
     if len(given) != 1:
@@ -114,10 +178,10 @@ def cmd_add(a) -> int:
     store = Store()
     if a.upsert:
         job, action = store.upsert_job(a.group, a.name, prompt, sched, catchup=a.catchup,
-                                       enabled=False if a.disabled else None, note=a.note, meta=meta)
+                                       enabled=False if a.disabled else None, note=a.note, meta=meta, by=_actor())
     else:
         job = store.add_job(a.group, a.name, prompt, sched, catchup=a.catchup, enabled=not a.disabled,
-                            note=a.note, meta=meta)
+                            note=a.note, meta=meta, by=_actor())
         action = "created"
     if a.json:
         _print_json({"action": action, "job": job})
@@ -160,6 +224,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--json", action="store_true")
 
+    s = sub.add_parser("revisions", help="a job's version history, newest first (removed jobs too)")
+    s.add_argument("job", help="id or group/name (a removed job's too)")
+    s.add_argument("--prompts", action="store_true",
+                   help="each revision's full prompt and a diff against the one before")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--json", action="store_true")
+
     s = sub.add_parser("add", help="add a job (or update it with --upsert)")
     s.add_argument("--group", required=True)
     s.add_argument("--name", required=True)
@@ -199,14 +270,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_list(a)
         if a.cmd == "history":
             return cmd_history(a)
+        if a.cmd == "revisions":
+            return cmd_revisions(a)
         if a.cmd == "add":
             return cmd_add(a)
         if a.cmd == "remove":
-            return _job_cmd(a, lambda st, j: st.remove_job(j["id"]))
+            return _job_cmd(a, lambda st, j: st.remove_job(j["id"], by=_actor()))
         if a.cmd == "pause":
-            return _job_cmd(a, lambda st, j: st.update_job(j["id"], {"enabled": False}))
+            return _job_cmd(a, lambda st, j: st.update_job(j["id"], {"enabled": False}, by=_actor()))
         if a.cmd == "resume":
-            return _job_cmd(a, lambda st, j: st.update_job(j["id"], {"enabled": True}))
+            return _job_cmd(a, lambda st, j: st.update_job(j["id"], {"enabled": True}, by=_actor()))
     except (StoreError, ScheduleError, ValueError, OSError) as e:
         print(f"agent-cron: {e}", file=sys.stderr)
         return 1

@@ -406,5 +406,10 @@ class Engine:
         return {"instance": self.ident.instance_id, "pid": self.ident.pid, "session": self.ident.session,
                 **self.groups_info(), "delivery": self.transport.describe(), "tick_seconds": self.tick_seconds}
 
+    def actor(self) -> dict:
+        """Who changes a job through this server, as the job's version history records it."""
+        return {"via": "mcp", "instance": self.ident.instance_id, "session": self.ident.session,
+                "transport": self.transport.kind}
+
 
 __all__ = ["Engine", "Identity", "identity_from_env", "render"]

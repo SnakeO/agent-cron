@@ -12,10 +12,12 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from agent_cron import schedule
+from agent_cron.store import Store
 from conftest import HAS_UNIX
 
 TOOLS = {"add", "update", "remove", "pause", "resume", "run_now", "list", "status", "bind_group", "unbind_group",
-         "report", "history"}
+         "report", "history", "revisions"}
 
 
 def set_clock(path: Path, when: datetime) -> None:
@@ -188,3 +190,54 @@ def test_legacy_claude_cron_group_env_still_works(env):
 
     me = run_session({**env, "CLAUDE_CRON_GROUP": "legacy"}, body)
     assert me["bound"]["legacy"] == "env" and me["default_group"] == "legacy"
+
+
+def test_revisions_tool_and_who_may_see_prompts(env):
+    # A job in a group this session never binds, changed from outside it
+    other = Store(Path(env["AGENT_CRON_HOME"]))
+    theirs = other.add_job("other", "secret", "Other words.", schedule.make(cron="0 9 * * *", tz="UTC"))
+    other.update_job(theirs["id"], {"prompt": "Other words, v2."})
+
+    async def body(s, c):
+        await c.call("bind_group", name="team")
+        await c.call("add", name="weekly", prompt="Line one.\nLine two.", cron="0 10 * * 1", timezone="UTC")
+        await c.call("update", job="weekly", expected_revision=1, prompt="Line one.\nLine two, changed.",
+                     cron="0 11 * * 1")
+        with pytest.raises(ToolFailed, match="revision"):
+            await c.call("update", job="weekly", expected_revision=1, prompt="stale")
+        await c.call("pause", job="weekly")
+        mine = await c.call("revisions", job="weekly", include_prompts=True)
+        short = await c.call("revisions", job="team/weekly", limit=1)
+        hidden = await c.call("revisions", job="other/secret", include_prompts=True)
+        await c.call("remove", job="weekly")
+        gone = await c.call("revisions", job="team/weekly")
+        by_id = await c.call("revisions", job=str(mine["job"]["id"]))
+        with pytest.raises(ToolFailed, match="no job"):
+            await c.call("revisions", job="team/never")
+        st = await c.call("status")
+        return mine, short, hidden, gone, by_id, st
+
+    mine, short, hidden, gone, by_id, st = run_session(env, body)
+
+    assert [(e["revision"], e["action"]) for e in mine["revisions"]] == [(2, "paused"), (2, "updated"), (1, "created")]
+    paused, updated, created = mine["revisions"]
+    assert updated["changed"] == ["prompt", "cron"] and updated["compared_with"] == 1
+    assert updated["schedule"] == "cron 0 11 * * 1 (UTC)" and paused["enabled"] is False
+    assert updated["prompt"] == "Line one.\nLine two, changed."
+    assert "-Line two.\n+Line two, changed." in updated["prompt_diff"]
+    by = created["changed_by"]
+    assert by["via"] == "mcp" and by["session"] == env["CLAUDE_CODE_SESSION_ID"] and by["instance"]
+    assert "transport" in by and "prompts_hidden" not in mine
+    assert short["total"] == 3 and len(short["revisions"]) == 1 and "prompt" not in short["revisions"][0]
+
+    # Another group's history: every entry and what changed, but no prompt text (as list shows it)
+    assert [e["action"] for e in hidden["revisions"]] == ["updated", "created"]
+    assert hidden["revisions"][0]["changed"] == ["prompt"] and hidden["revisions"][0]["changed_by"] is None
+    assert all("prompt" not in e and "prompt_diff" not in e for e in hidden["revisions"])
+    assert 'bind_group("other")' in hidden["prompts_hidden"]
+
+    # A removed job keeps its history, by group/name or by id
+    assert gone["job"]["exists"] is False and gone["revisions"][0]["action"] == "removed"
+    assert by_id["revisions"] == gone["revisions"]
+    counts = {j["ref"]: j["revisions_recorded"] for j in st["jobs"]}
+    assert counts == {"other/secret": 2}

@@ -182,6 +182,7 @@ Claude Code and Antigravity accept prompts mid-turn. Codex processes queued mess
   so a clock that steps backwards never repeats one.
 - **Edits** bump the job's revision and cancel its runs that weren't sent yet; a run already sent keeps the revision it
   was sent with. Pass `expected_revision` to `update` so a change made in the meantime is refused, not overwritten.
+  Every revision is kept (see [Version history](#version-history)).
 - **Pause / resume:** resume continues from the next future time; what was missed while paused isn't sent.
 - **`run_now`** sends a manual run right away and leaves the schedule alone.
 
@@ -218,9 +219,52 @@ conversation id) are retried.
 | `status(runs?)` | delivery health, this session's groups, every group's owner and subscribers, next due, recent runs |
 | `bind_group(name, make_default?)` / `unbind_group(name)` | subscribe to or leave a named group |
 | `report(run_id, status, result?)` | record a run's outcome: `ok`, `failed` or `skipped` |
-| `history(job?, group?, limit?)` | recent runs, newest first |
+| `history(job?, group?, limit?)` | recent runs, newest first (each with the revision it fired under) |
+| `revisions(job, limit?, include_prompts?)` | a job's version history, newest first (removed jobs too) |
 
 `job` is an id, `group/name`, or a bare name (looked up in the default group, then the other bound groups).
+
+## Version history
+
+Every change to a job is kept: a full copy of its prompt and schedule fields after the change, when it happened and
+who made it (the MCP server's instance id and session id, or `cli` and the calling session when there is one). `add`,
+`update` (renames too), `pause`, `resume` and `remove` each add an entry. Pausing and resuming keep the revision
+number, as before. A run's `revision` in `history` points at the entry it fired under.
+
+- **`revisions(job, limit=20, include_prompts=false)`**, newest first. Each entry has `revision`, `action`
+  (`created`, `updated`, `renamed`, `paused`, `resumed`, `removed`, or `baseline`), `changed_at`, `changed_by`, the
+  schedule fields, and `changed`: the fields that differ from the entry before. With `include_prompts`, each entry
+  also has `prompt` and `prompt_diff`, a unified diff against the entry before. Prompt text follows the rule `list`
+  uses: only for groups this session has bound (others get the same entries without it, and a `prompts_hidden` note).
+- **Removed jobs keep their history.** Look one up by its id or its last `group/name`; a name a job had before a
+  rename finds it too.
+- **`agent-cron revisions JOB [--prompts] [--limit N] [--json]`** prints the same from the command line (with
+  `--prompts`, for every group, like `status --prompts`):
+
+```
+[1] team/standup  now revision 2  (3 entries, newest first)
+  rev 2    paused   2026-12-12 15:27 UTC  by cli session 0f0e0d0c-...  changed: enabled
+           cron 30 9 * * 1-5 (America/Chicago)  paused  catchup once
+  rev 2    updated  2026-12-12 15:20 UTC  by mcp session 0f0e0d0c-... (unix-socket)  changed: prompt, cron
+           cron 30 9 * * 1-5 (America/Chicago)  on  catchup once
+           --- revision 1
+           +++ revision 2
+           @@ -1,2 +1,2 @@
+            Post the standup.
+           -List blockers.
+           +List blockers first.
+  rev 1    created  2026-12-12 15:02 UTC  by mcp session 0f0e0d0c-... (unix-socket)
+           cron 0 9 * * 1-5 (America/Chicago)  on  catchup once
+           | Post the standup.
+           | List blockers.
+```
+
+**Stores made by older releases.** The first server or CLI write on this version adds the history table and records
+one `baseline` entry per existing job: the job as it was then, since older text was never kept. Older releases can
+keep running on the same store: the store's `schema_version` stays 1, which is what they check, and the new layout is
+recorded apart from it (status reports it as `schema_version` 2). Changes they make aren't recorded, so the history
+shows them as entries with `"recorded": false` and a `history_note`, such as "changed by an older agent-cron; text
+not recorded" for revisions whose text is gone.
 
 ## Command line
 
@@ -229,6 +273,7 @@ agent-cron mcp                          the MCP server (started by Claude Code, 
 agent-cron status [--json] [--prompts] [--runs N]
 agent-cron list [--group G] [--json] [--prompts]
 agent-cron history [JOB] [--group G] [--limit N] [--json]
+agent-cron revisions JOB [--prompts] [--limit N] [--json]
 agent-cron add --group G --name N (--cron EXPR | --at TIME) (--prompt TEXT | --prompt-file F | --prompt-stdin)
                [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
 agent-cron pause|resume|remove JOB
@@ -239,7 +284,7 @@ agent-cron home
 nothing changes (`"action": "unchanged"`), change a value and the job is updated (its revision goes up). The CLI writes
 to the store directly; the session that fires the group picks changes up on its next tick.
 
-`status`, `list` and `history` only read. `status` on a machine with no store prints an empty snapshot and creates
+`status`, `list`, `history` and `revisions` only read. `status` on a machine with no store prints an empty snapshot and creates
 nothing.
 
 ## Status JSON
@@ -253,7 +298,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
   "version": "0.2.0",
   "generated_at": "2026-12-10T15:00:00.000000Z",   // all times are UTC, fixed width
   "home": "...",
-  "store": {"path": "...", "exists": true, "schema_version": 1},
+  "store": {"path": "...", "exists": true, "schema_version": 2},
   "delivery": {"available": true, "live_instances": 2, "reason": null},  // can any running session take prompts now?
   "groups": [{
     "name": "team", "private": false, "jobs": 3, "enabled_jobs": 2, "subscribers": 2,
@@ -272,7 +317,8 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
     "enabled": true, "finished": false, "catchup": "once", "revision": 2,
     "next_due": "...", "next_due_local": "2026-12-11T09:00:00-06:00", "last_scheduled": "...",
     "note": null, "meta": {"any": "json"}, "prompt_chars": 812, "created_at": "...", "updated_at": "...",
-    "last_run": { /* a run, as below, or null */ }
+    "last_run": { /* a run, as below, or null */ },
+    "revisions_recorded": 3                                                         // version history entries
     // "prompt": "..." only with --prompts
   }],
   "runs": [{

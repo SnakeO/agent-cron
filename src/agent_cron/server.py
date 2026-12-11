@@ -31,7 +31,8 @@ report(run_id, status, result).
 
 Jobs live in groups. This session has a private group of its own; named groups (bind_group, or AGENT_CRON_GROUP in
 the environment) are shared across Claude Code, Codex and Antigravity sessions, and exactly one session at a time fires each
-group. Only groups this session has bound can be changed from here; status shows every group.
+group. Only groups this session has bound can be changed from here; status shows every group. Every change to a job
+is kept: revisions(job) shows what it said at each revision, who changed it and when.
 
 Schedules are five-field cron in an IANA time zone (this machine's by default), or a one-shot ISO 8601 time with an
 offset. Catch-up: "once" sends one prompt for the latest missed occurrence; "skip" records the gap and waits for the
@@ -107,7 +108,8 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
         try:
             g = need_bound(group) if group else engine.default_group
             sched = schedule.make(cron=cron, at=at, tz=timezone)
-            job = engine.store.add_job(g, name, prompt, sched, catchup=catchup, enabled=enabled, note=note, meta=meta)
+            job = engine.store.add_job(g, name, prompt, sched, catchup=catchup, enabled=enabled, note=note, meta=meta,
+                                       by=engine.actor())
         except (StoreError, ScheduleError) as e:
             fail(e)
         engine.wake()
@@ -143,7 +145,7 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
                 changes["note"] = note
             if meta is not None:
                 changes["meta"] = meta
-            out = engine.store.update_job(cur["id"], changes, expected_revision=expected_revision)
+            out = engine.store.update_job(cur["id"], changes, expected_revision=expected_revision, by=engine.actor())
         except (StoreError, ScheduleError) as e:
             fail(e)
         engine.wake()
@@ -151,19 +153,22 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
 
     @server.tool()
     def remove(job: str, expected_revision: int | None = None) -> dict:
-        """Delete a job. Its unsent runs are cancelled; its history stays."""
+        """Delete a job. Its unsent runs are cancelled; its run history and version history stay."""
+        engine = current.get()
         cur = mine(job)
         try:
-            return {"removed": current.get().store.remove_job(cur["id"], expected_revision=expected_revision)}
+            return {"removed": engine.store.remove_job(cur["id"], expected_revision=expected_revision,
+                                                       by=engine.actor())}
         except StoreError as e:
             fail(e)
 
     @server.tool()
     def pause(job: str) -> dict:
         """Stop a job firing until resume. Unsent scheduled runs are cancelled."""
+        engine = current.get()
         cur = mine(job)
         try:
-            return current.get().store.update_job(cur["id"], {"enabled": False})
+            return engine.store.update_job(cur["id"], {"enabled": False}, by=engine.actor())
         except StoreError as e:
             fail(e)
 
@@ -173,7 +178,7 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
         engine = current.get()
         cur = mine(job)
         try:
-            out = engine.store.update_job(cur["id"], {"enabled": True})
+            out = engine.store.update_job(cur["id"], {"enabled": True}, by=engine.actor())
         except StoreError as e:
             fail(e)
         engine.wake()
@@ -254,7 +259,8 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
 
     @server.tool()
     def history(job: str | None = None, group: str | None = None, limit: int = 20) -> dict:
-        """Recent runs, newest first: one job's, one group's, or those of this session's bound groups."""
+        """Recent runs, newest first: one job's, one group's, or those of this session's bound groups. Each run
+        has the job revision it fired under; revisions(job) shows what the job said at that revision."""
         engine = current.get()
         try:
             if job:
@@ -267,6 +273,28 @@ def build_server(current: ContextVar[Engine]) -> MCPServer:
         except (StoreError, ScheduleError) as e:
             fail(e)
         return {"runs": runs}
+
+    @server.tool()
+    def revisions(job: str, limit: int = 20, include_prompts: bool = False) -> dict:
+        """A job's version history, newest first: every add, update, rename, pause, resume and remove, each with
+        its revision, when, who changed it (via, instance, session), the schedule fields and the fields that
+        changed since the entry before. Use it to see what a job said when a run fired (history gives each run's
+        revision) or what another session changed. `job` is an id, "group/name" or a bare name, as elsewhere;
+        removed jobs keep their history, so look one up by its id or group/name (an old name finds a renamed job).
+        include_prompts adds each revision's full prompt and a unified diff against the one before, for groups this
+        session has bound (others show the same entries without prompt text, as list does). Entries with
+        "recorded": false are changes an older agent-cron made without keeping history."""
+        engine = current.get()
+        try:
+            found = engine.store.find_history(job, groups=bound(), default_group=engine.default_group)
+            show = include_prompts and found["group"] in engine.bound
+            out = engine.store.job_revisions(found["id"], limit=limit, include_prompts=show)
+        except (StoreError, ScheduleError) as e:
+            fail(e)
+        if include_prompts and not show:
+            out["prompts_hidden"] = (f'prompts are shown only for groups this session has bound: '
+                                     f'bind_group("{found["group"]}") to see them')
+        return out
 
     return server
 

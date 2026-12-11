@@ -6,8 +6,8 @@ import sys
 import pytest
 
 
-def cli(home, *args, stdin=None, check=True, env_var="AGENT_CRON_HOME"):
-    env = {**os.environ, env_var: str(home)}
+def cli(home, *args, stdin=None, check=True, env_var="AGENT_CRON_HOME", env_extra=None):
+    env = {**os.environ, env_var: str(home), **(env_extra or {})}
     p = subprocess.run([sys.executable, "-m", "agent_cron", *args], input=stdin, capture_output=True, text=True,
                        env=env)
     if check and p.returncode != 0:

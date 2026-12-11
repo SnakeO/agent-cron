@@ -1,8 +1,14 @@
 """The store: SQLite in WAL mode, one file per user, shared by every agent-cron process.
 
-Tables: groups, jobs (full prompt verbatim, schedule, revision, next due time), runs (one row per scheduled
+Tables: groups, jobs (full prompt verbatim, schedule, revision, next due time), job_revisions (the version history:
+one full snapshot of a job's editable fields per change, kept after the job is removed), runs (one row per scheduled
 occurrence or manual run, with its delivery state and the session's report), instances and bindings (who is
-running and which groups they serve), meta (schema version).
+running and which groups they serve), meta (schema versions).
+
+Schema versions. Releases before version history (agent-cron 0.2.0, claude-cron 0.1.0) read meta "schema_version"
+when they open the store and refuse anything above 1. A change those releases can live with (a table they never
+read) leaves "schema_version" alone and moves "layout_version" instead, so a session still on an older release keeps
+working beside newer ones. Its writes just leave gaps in the history, which the reader shows as such.
 
 Run states:
     pending      claimed, nothing sent yet (safe to send)
@@ -18,6 +24,7 @@ Run states:
 
 from __future__ import annotations
 
+import difflib
 import json
 import sqlite3
 from collections.abc import Iterable, Iterator
@@ -29,7 +36,10 @@ from . import paths
 from .clock import Clock, SystemClock, iso, parse_iso
 from .schedule import Schedule, ScheduleError, check_group, check_name, default_catchup, next_after
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # the layout this code writes (meta "layout_version"); status reports it as schema_version
+COMPAT_VERSION = 1  # the highest meta "schema_version" this code can open
+# The meta "schema_version" each layout needs from a reader. Version history (2) only adds a table, so it needs 1.
+NEEDS = {1: 1, 2: 1}
 MAX_PROMPT_BYTES = 256 * 1024
 REPORT_STATUSES = ("ok", "failed", "skipped")
 CATCHUP = ("once", "skip")
@@ -118,7 +128,45 @@ CREATE TABLE bindings (
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """,
+    # Version history. Safe to run again: every statement checks first. Jobs that exist when it runs get one
+    # "baseline" row (the job as it is then), since nothing older was kept.
+    2: """
+CREATE TABLE IF NOT EXISTS job_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id INTEGER NOT NULL,
+  grp TEXT NOT NULL,
+  name TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  cron TEXT,
+  tz TEXT NOT NULL,
+  at TEXT,
+  catchup TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  note TEXT,
+  meta TEXT,
+  changed_at TEXT NOT NULL,
+  via TEXT,
+  by_instance TEXT,
+  by_session TEXT,
+  by_transport TEXT
+);
+CREATE INDEX IF NOT EXISTS job_revisions_job ON job_revisions (job_id, id);
+CREATE INDEX IF NOT EXISTS job_revisions_ref ON job_revisions (grp, name);
+INSERT INTO job_revisions (job_id, grp, name, revision, action, prompt, kind, cron, tz, at, catchup, enabled, note,
+                           meta, changed_at)
+  SELECT id, grp, name, revision, 'baseline', prompt, kind, cron, tz, at, catchup, enabled, note, meta, updated_at
+  FROM jobs WHERE NOT EXISTS (SELECT 1 FROM job_revisions r WHERE r.job_id = jobs.id);
+""",
 }
+
+ACTIONS = ("baseline", "created", "updated", "renamed", "paused", "resumed", "removed")
+OLDER = "changed by an older agent-cron; text not recorded"
+# The fields compared between revisions: (name in the output, column)
+COMPARED = (("name", "name"), ("prompt", "prompt"), ("cron", "cron"), ("at", "at"), ("timezone", "tz"),
+            ("catchup", "catchup"), ("enabled", "enabled"), ("note", "note"), ("meta", "meta"))
 
 
 class StoreError(Exception):
@@ -215,6 +263,57 @@ def run_dict(row) -> dict:
     }
 
 
+def _state(row) -> dict:
+    """A job's editable fields from a jobs or job_revisions row (both use the same column names)."""
+    return {
+        "group": row["grp"],
+        "name": row["name"],
+        "ref": f"{row['grp']}/{row['name']}",
+        "kind": row["kind"],
+        "cron": row["cron"],
+        "at": row["at"],
+        "timezone": row["tz"],
+        "schedule": schedule_of(row).describe(),
+        "catchup": row["catchup"],
+        "enabled": bool(row["enabled"]),
+        "note": row["note"],
+        "meta": _unjson(row["meta"]),
+        "prompt_chars": len(row["prompt"]),
+    }
+
+
+def _changed(row, prev) -> list[str]:
+    out = []
+    for label, col in COMPARED:
+        a, b = prev[col], row[col]
+        if col == "enabled":
+            a, b = bool(a), bool(b)
+        if a != b:
+            out.append(label)
+    return out
+
+
+def _by(row) -> dict | None:
+    if not any(row[k] for k in ("via", "by_instance", "by_session", "by_transport")):
+        return None
+    return {"via": row["via"], "instance": row["by_instance"], "session": row["by_session"],
+            "transport": row["by_transport"]}
+
+
+def _gap(first: int, last: int) -> dict:
+    return {"revision": last, "revisions": [first, last], "action": "unrecorded", "recorded": False,
+            "changed_at": None, "changed_by": None, "history_note": OLDER}
+
+
+def prompt_diff(old: str, new: str, old_rev: int, new_rev: int) -> str | None:
+    """A unified diff of two prompts, or None when they're the same."""
+    if old == new:
+        return None
+    lines = difflib.unified_diff(old.splitlines(), new.splitlines(), f"revision {old_rev}", f"revision {new_rev}",
+                                 lineterm="")
+    return "\n".join(lines)
+
+
 class Store:
     def __init__(self, base: Path | str | None = None, clock: Clock | None = None, *, readonly: bool = False):
         self.base = Path(base) if base is not None else paths.home()
@@ -264,25 +363,37 @@ class Store:
         finally:
             conn.close()
 
+    @staticmethod
+    def _versions(conn: sqlite3.Connection) -> tuple[int, int]:
+        """(meta schema_version, layout version). A store written only by older releases has no layout_version:
+        its layout is its schema_version."""
+        if not conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+            return 0, 0
+        vals = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('schema_version', 'layout_version')")
+                    .fetchall())
+        compat = int(vals.get("schema_version") or 0)
+        return compat, int(vals.get("layout_version") or compat)
+
     def migrate(self) -> None:
+        """Bring the store's layout up to SCHEMA_VERSION in one transaction (writers queue behind it, and the
+        next process to get there finds nothing left to do)."""
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                have = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
-                version = 0
-                if have:
-                    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-                    version = int(row["value"]) if row else 0
-                if version > SCHEMA_VERSION:
-                    raise StoreError(f"the store at {self.path} is schema {version}, newer than this agent-cron "
-                                     f"knows ({SCHEMA_VERSION}): upgrade agent-cron")
-                for v in range(version + 1, SCHEMA_VERSION + 1):
+                compat, layout = self._versions(conn)
+                if compat > COMPAT_VERSION:
+                    raise StoreError(f"the store at {self.path} is schema {compat}, newer than this agent-cron "
+                                     f"knows ({COMPAT_VERSION}): upgrade agent-cron")
+                for v in range(layout + 1, SCHEMA_VERSION + 1):
                     for stmt in MIGRATIONS[v].split(";"):
                         if stmt.strip():
                             conn.execute(stmt)
-                    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", (str(v),))
+                    compat = max(compat, NEEDS[v])
+                    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                                 (str(compat),))
+                    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('layout_version', ?)", (str(v),))
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -291,9 +402,16 @@ class Store:
             conn.close()
 
     def schema_version(self) -> int:
+        """The store's layout version (what status reports)."""
         with self.read() as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            return int(row["value"]) if row else 0
+            return self._versions(conn)[1]
+
+    @staticmethod
+    def _has_history(conn: sqlite3.Connection) -> bool:
+        """Whether the store has the version history table (a store no newer release has opened yet doesn't;
+        read-only opens never migrate)."""
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_revisions'").fetchone() \
+            is not None
 
     def now(self) -> datetime:
         return self.clock.now()
@@ -330,8 +448,21 @@ class Store:
             return sched.at
         return next_after(sched, after)
 
+    def _record(self, conn: sqlite3.Connection, row, action: str, by: dict | None, when: datetime) -> None:
+        """One version history row: `row` is the job after the change (before it, for a removal). `by` says who
+        made the change: {"via": "mcp" | "cli", "instance", "session", "transport"}."""
+        by = by or {}
+        conn.execute(
+            "INSERT INTO job_revisions (job_id, grp, name, revision, action, prompt, kind, cron, tz, at, catchup,"
+            " enabled, note, meta, changed_at, via, by_instance, by_session, by_transport)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (row["id"], row["grp"], row["name"], row["revision"], action, row["prompt"], row["kind"], row["cron"],
+             row["tz"], row["at"], row["catchup"], row["enabled"], row["note"], row["meta"], iso(when),
+             by.get("via"), by.get("instance"), by.get("session"), by.get("transport")))
+
     def add_job(self, group: str, name: str, prompt: str, sched: Schedule, *, catchup: str | None = None,
-                enabled: bool = True, note: str | None = None, meta: dict | None = None) -> dict:
+                enabled: bool = True, note: str | None = None, meta: dict | None = None,
+                by: dict | None = None) -> dict:
         group, name = check_group(group), check_name(name)
         prompt = self._check_prompt(prompt)
         now = self.now()
@@ -351,24 +482,27 @@ class Store:
             except sqlite3.IntegrityError:
                 raise StoreError(f'a job named "{name}" already exists in group "{group}" (update it instead)')
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (cur.lastrowid,)).fetchone()
+            self._record(conn, row, "created", by, now)
         return job_dict(row)
 
     def upsert_job(self, group: str, name: str, prompt: str, sched: Schedule, *, catchup: str | None = None,
-                   enabled: bool | None = None, note: str | None = None, meta: dict | None = None) -> tuple[dict, str]:
+                   enabled: bool | None = None, note: str | None = None, meta: dict | None = None,
+                   by: dict | None = None) -> tuple[dict, str]:
         """Add the job, or bring the job with this group and name up to date. Returns (job, "created" |
         "updated" | "unchanged"); re-running with the same values changes nothing."""
         group, name = check_group(group), check_name(name)
         existing = self.find_job_row(group, name)
         if existing is None:
             return self.add_job(group, name, prompt, sched, catchup=catchup,
-                                enabled=True if enabled is None else enabled, note=note, meta=meta), "created"
+                                enabled=True if enabled is None else enabled, note=note, meta=meta,
+                                by=by), "created"
         changes: dict = {"prompt": prompt, "schedule": sched, "note": note, "meta": meta}
         if catchup is not None:
             changes["catchup"] = catchup
         if enabled is not None:
             changes["enabled"] = enabled
         before = existing["revision"], bool(existing["enabled"])
-        job = self.update_job(existing["id"], changes)
+        job = self.update_job(existing["id"], changes, by=by)
         changed = (job["revision"], job["enabled"]) != before
         return job, ("updated" if changed else "unchanged")
 
@@ -425,9 +559,11 @@ class Store:
                                     gl).fetchall()
         return [job_dict(r, include_prompt=include_prompt) for r in rows]
 
-    def update_job(self, job_id: int, changes: dict, expected_revision: int | None = None) -> dict:
+    def update_job(self, job_id: int, changes: dict, expected_revision: int | None = None,
+                   by: dict | None = None) -> dict:
         """Apply `changes` (prompt, schedule, catchup, enabled, note, meta, name). Any real change bumps the
-        revision and cancels the job's runs that haven't been sent; a run already sent keeps its revision."""
+        revision and cancels the job's runs that haven't been sent; a run already sent keeps its revision.
+        Pausing or resuming alone keeps the revision. Every real change adds a version history row."""
         now = self.now()
         with self.tx() as conn:
             row = self.job_row(job_id, conn)
@@ -489,10 +625,16 @@ class Store:
                 if "name" in sets:
                     conn.execute("UPDATE runs SET job_name = ? WHERE job_id = ? AND state = 'pending'",
                                  (sets["name"], job_id))
+            if "revision" in sets:
+                edited = set(sets) - {"revision", "enabled", "next_due", "finished", "updated_at"}
+                action = "renamed" if edited == {"name"} and "enabled" not in sets else "updated"
+            else:
+                action = "resumed" if sets.get("enabled") == 1 else "paused"
             row = self.job_row(job_id, conn)
+            self._record(conn, row, action, by, now)
         return job_dict(row)
 
-    def remove_job(self, job_id: int, expected_revision: int | None = None) -> dict:
+    def remove_job(self, job_id: int, expected_revision: int | None = None, by: dict | None = None) -> dict:
         now = self.now()
         with self.tx() as conn:
             row = self.job_row(job_id, conn)
@@ -501,10 +643,125 @@ class Store:
             if expected_revision is not None and row["revision"] != expected_revision:
                 raise Conflict(f'job {row["grp"]}/{row["name"]} is at revision {row["revision"]}, not '
                                f"{expected_revision}")
+            self._record(conn, row, "removed", by, now)
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             conn.execute("UPDATE runs SET state = 'cancelled', last_error = 'job removed', updated_at = ? "
                          "WHERE job_id = ? AND state = 'pending'", (iso(now), job_id))
         return job_dict(row)
+
+    # -- version history ------------------------------------------------------------------------------------------
+
+    def find_history(self, ref: str | int, groups: Iterable[str] | None = None,
+                     default_group: str | None = None) -> dict:
+        """The job whose history `ref` names: a live job (by id, "group/name" or bare name, as resolve), else a
+        removed one by its id or its group/name, or a live one by a name it had before a rename. Returns
+        {"id", "group", "name", "ref", "exists"}."""
+        try:
+            job = self.resolve(ref, groups=groups, default_group=default_group)
+            return {"id": job["id"], "group": job["group"], "name": job["name"], "ref": job["ref"], "exists": True}
+        except NotFound:
+            pass
+        text = str(ref).strip()
+        with self.read() as conn:
+            row = None
+            if self._has_history(conn):
+                newest = "SELECT * FROM job_revisions WHERE {} ORDER BY id DESC LIMIT 1"
+                if text.isdigit():
+                    row = conn.execute(newest.format("job_id = ?"), (int(text),)).fetchone()
+                elif "/" in text:
+                    g, n = text.split("/", 1)
+                    row = conn.execute(newest.format("grp = ? AND name = ?"), (g.lower(), n)).fetchone()
+                else:
+                    if default_group:
+                        row = conn.execute(newest.format("grp = ? AND name = ?"), (default_group, text)).fetchone()
+                    if row is None and groups:
+                        gl = list(groups)
+                        ids = conn.execute(f"SELECT DISTINCT job_id FROM job_revisions WHERE name = ? AND grp IN "
+                                           f"({','.join('?' * len(gl))})", (text, *gl)).fetchall()
+                        if len(ids) > 1:
+                            raise StoreError(f'"{text}" names jobs in several groups: use group/name or the id')
+                        if ids:
+                            row = conn.execute(newest.format("job_id = ?"), (ids[0]["job_id"],)).fetchone()
+            if row is None:
+                raise NotFound(f"no job {text!r}, and no history of one")
+            live = self.job_row(row["job_id"], conn)
+            last = live if live is not None else conn.execute(newest.format("job_id = ?"),
+                                                              (row["job_id"],)).fetchone()
+        return {"id": row["job_id"], "group": last["grp"], "name": last["name"],
+                "ref": f"{last['grp']}/{last['name']}", "exists": live is not None}
+
+    def job_revisions(self, job_id: int, *, limit: int = 20, include_prompts: bool = False) -> dict:
+        """A job's version history, newest first: {"job", "revisions", "total"}. Each entry has the revision, the
+        action, when, who changed it, the job's fields after the change and which of them changed since the entry
+        before. Changes an older agent-cron made (it keeps no history) show as entries with "recorded": false.
+        With include_prompts, each entry also has the full prompt and a unified diff against the one before."""
+        limit = max(1, min(int(limit), 500))
+        with self.read() as conn:
+            rows = (conn.execute("SELECT * FROM job_revisions WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
+                    if self._has_history(conn) else [])
+            live = self.job_row(job_id, conn)
+        if live is None and not rows:
+            raise NotFound(f"no job with id {job_id}, and no history of one")
+
+        entries: list[dict] = []
+        prev = None  # the last row with the job's fields: a history row, or the live job
+
+        def add_state(row, base: dict) -> None:
+            nonlocal prev
+            first = (prev["revision"] if prev is not None else 0) + 1
+            if row["revision"] > first:
+                entries.append(_gap(first, row["revision"] - 1))
+            base.update(_state(row))
+            base["changed"] = _changed(row, prev) if prev is not None else []
+            base["compared_with"] = prev["revision"] if prev is not None else None
+            base["_row"], base["_prev"] = row, prev
+            entries.append(base)
+            prev = row
+
+        for r in rows:
+            entry = {"revision": r["revision"], "action": r["action"], "recorded": True,
+                     "changed_at": r["changed_at"], "changed_by": _by(r)}
+            if r["action"] == "baseline":
+                entry["history_note"] = "baseline: the job as it was when version history began"
+            add_state(r, entry)
+
+        # What an older agent-cron did after the last row: the job as it is now stands for its latest change
+        older = {"recorded": False, "changed_by": None}
+        as_now = "by an older agent-cron; recorded from the job as it is now"
+        if live is not None:
+            if prev is None or live["revision"] > prev["revision"]:
+                created = prev is None and live["revision"] == 1
+                add_state(live, {"revision": live["revision"], "action": "created" if created else "updated",
+                                 **older, "changed_at": live["created_at"] if created else live["updated_at"],
+                                 "history_note": f"{'added' if created else 'changed'} {as_now}"})
+            elif bool(live["enabled"]) != bool(prev["enabled"]):
+                add_state(live, {"revision": live["revision"], "action": "resumed" if live["enabled"] else "paused",
+                                 **older, "changed_at": live["updated_at"],
+                                 "history_note": f"paused or resumed {as_now}"})
+        elif prev is not None and rows[-1]["action"] != "removed":
+            entries.append({"revision": prev["revision"], "action": "removed", **older, "changed_at": None,
+                            "history_note": "removed by an older agent-cron; not recorded"})
+
+        total = len(entries)
+        shown = entries[::-1][:limit]
+        for e in shown:
+            row, before = e.pop("_row", None), e.pop("_prev", None)
+            if include_prompts and row is not None:
+                e["prompt"] = row["prompt"]
+                e["prompt_diff"] = (prompt_diff(before["prompt"], row["prompt"], before["revision"], row["revision"])
+                                    if before is not None else None)
+        last = live if live is not None else rows[-1]
+        job = {"id": job_id, "group": last["grp"], "name": last["name"], "ref": f"{last['grp']}/{last['name']}",
+               "exists": live is not None, "revision": live["revision"] if live is not None else None}
+        return {"job": job, "revisions": shown, "total": total}
+
+    def revision_counts(self) -> dict[int, int]:
+        """How many version history rows each job has, by job id (empty before the store has the table)."""
+        with self.read() as conn:
+            if not self._has_history(conn):
+                return {}
+            rows = conn.execute("SELECT job_id, COUNT(*) AS n FROM job_revisions GROUP BY job_id").fetchall()
+        return {r["job_id"]: r["n"] for r in rows}
 
     def due_jobs(self, group: str, now: datetime) -> list:
         with self.read() as conn:
@@ -754,4 +1011,5 @@ class Store:
 
 
 __all__ = ["Store", "StoreError", "NotFound", "Conflict", "ScheduleError", "job_dict", "run_dict", "schedule_of",
-           "REPORT_STATUSES", "CATCHUP", "MAX_PROMPT_BYTES", "SCHEMA_VERSION"]
+           "prompt_diff", "REPORT_STATUSES", "CATCHUP", "MAX_PROMPT_BYTES", "SCHEMA_VERSION", "COMPAT_VERSION",
+           "ACTIONS"]

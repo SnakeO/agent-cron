@@ -10,7 +10,8 @@ Schema "agent-cron.status/1" (fields are only ever added within a schema version
                   started_at, heartbeat_at, alive}]
     jobs:       [{id, group, name, ref, kind, cron, at, timezone, schedule, enabled, finished, catchup, revision,
                   next_due, next_due_local, last_scheduled, note, meta, prompt_chars, created_at, updated_at,
-                  last_run, prompt (only when asked for)}]
+                  last_run, revisions_recorded, prompt (only when asked for)}]
+                revisions_recorded: how many version history entries the job has (`agent-cron revisions JOB`)
     runs:       the newest runs, newest first: [{id, job_id, group, job, kind, revision, scheduled_for, missed,
                   state, msg_id, attempts, error, delivery, retry_of, created_at, sent_at, report, outcome}]
 
@@ -55,6 +56,7 @@ def build(store: Store, *, include_prompts: bool = False, runs: int = 20, alive_
     try:
         jobs = store.list_jobs(include_prompt=include_prompts)
         last = store.last_runs()
+        counts = store.revision_counts()
         instances = store.instances()
         known_groups = store.groups()
         recent = store.history(limit=runs) if runs > 0 else []
@@ -69,6 +71,7 @@ def build(store: Store, *, include_prompts: bool = False, runs: int = 20, alive_
             live.append(inst)
     for job in jobs:
         job["last_run"] = last.get(job["id"])
+        job["revisions_recorded"] = counts.get(job["id"], 0)
         if include_prompts and prompt_groups is not None and job["group"] not in prompt_groups:
             job.pop("prompt", None)
 
