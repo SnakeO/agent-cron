@@ -1,8 +1,6 @@
 # agent-cron
 
-[![agent-cron: a cron job firing, its prompt landing in a coding-agent session, no expiry](docs/media/claude-cron.gif)](docs/media/claude-cron.mp4)
-
-[Watch the 45 second overview](docs/media/claude-cron.mp4) (MP4, 1080p)
+https://github.com/user-attachments/assets/ee41f751-cd67-45cf-b347-e1bc5cda621e
 
 Scheduled prompts for **Claude Code** and **Antigravity (`agy`)** sessions (formerly `claude-cron`). `agent-cron` is an
 MCP server: you give it a cron expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your
