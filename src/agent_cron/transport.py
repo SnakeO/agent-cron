@@ -1,6 +1,6 @@
 """Delivering a prompt into the coding-agent session that started this process.
 
-Two host transports are supported:
+Three host transports are supported:
 
 1. **Claude Code** (`UnixTransport` on macOS/Linux, `PipeTransport` on Windows):
    Claude Code sessions accept peer messages on a local endpoint exposed to their child processes via
@@ -13,6 +13,8 @@ Two host transports are supported:
    The parent `agy` session's `conversationId` is discovered from `$AGY_CONVERSATION_ID`, open conversation files
    on the ancestor `agy` process (`lsof` on macOS, `/proc/<pid>/fd` on Linux), or Antigravity's
    `cache/last_conversations.json` and `presence/*.lock` files.
+
+3. **Codex** queues the prompt for the thread identified by the MCP request metadata.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -622,6 +625,44 @@ class AgyTransport(Transport):
             raise MaybeSent(f"agentapi send-message exited {proc.returncode}: {tail}")
         if hook:
             hook("written")
+        return []
+
+
+class CodexTransport(Transport):
+    """Queue a prompt as the next user message of one local Codex thread."""
+
+    kind = "codex-queue"
+
+    def __init__(self, binary: str, thread_id: str):
+        if not _UUID_RE.fullmatch(thread_id):
+            raise ValueError("invalid Codex thread UUID")
+        self.session_id = thread_id.lower()
+        self.binary = shutil.which(binary)
+        if not self.binary:
+            self.reason = f"Codex executable unavailable: {binary}"
+            return
+        try:
+            probe = subprocess.run([self.binary, "queue", "--help"], timeout=5,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.reason = f"could not check codex queue: {type(e).__name__}"
+            return
+        self.available = probe.returncode == 0
+        if not self.available:
+            self.reason = "this Codex CLI does not support codex queue"
+
+    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+        if not self.available:
+            raise NotSent(self.reason)
+        try:
+            proc = subprocess.run([self.binary, "queue", "--thread", self.session_id, "--message", body],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        except (OSError, ValueError) as e:
+            raise NotSent(f"could not launch codex queue: {e}") from e
+        except subprocess.TimeoutExpired as e:
+            raise MaybeSent("codex queue timed out") from e
+        if proc.returncode:
+            raise MaybeSent(f"codex queue exited {proc.returncode}")
         return []
 
 

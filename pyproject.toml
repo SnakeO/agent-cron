@@ -1,12 +1,12 @@
 [project]
 name = "agent-cron"
 version = "0.2.0"
-description = "Scheduled prompts for Claude Code and Antigravity (agy) sessions: an MCP server that delivers cron jobs into the session that started it."
+description = "Scheduled prompts for Claude Code, Codex and Antigravity (agy) sessions: an MCP server that delivers cron jobs into the session that started it."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "SnakeO" }]
-keywords = ["cron", "scheduler", "mcp", "claude-code", "antigravity", "agy"]
+keywords = ["cron", "scheduler", "mcp", "claude-code", "codex", "antigravity", "agy"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",

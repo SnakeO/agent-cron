@@ -2,21 +2,23 @@
 
 https://github.com/user-attachments/assets/ee41f751-cd67-45cf-b347-e1bc5cda621e
 
-Scheduled prompts for **Claude Code** and **Antigravity (`agy`)** sessions (formerly `claude-cron`). `agent-cron` is an
+Scheduled prompts for **Claude Code**, **Codex** and **Antigravity (`agy`)** sessions (formerly `claude-cron`). `agent-cron` is an
 MCP server: you give it a cron expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your
 session as a message.
 
-- **Works in Claude Code and Antigravity (`agy`).** Every session starts its own `agent-cron` MCP server and delivers
+- **Works in Claude Code, Codex and Antigravity (`agy`).** Every session starts its own `agent-cron` MCP server and delivers
   straight into its parent session:
   - In **Claude Code**, `agent-cron` writes to the session's local peer socket (or named pipe on Windows). Because the
     session started the server itself, prompts arrive without an approval hold. (A cron daemon or LaunchAgent writing to
     the same socket would be held for approval.)
+  - In **Codex**, the server reads the thread UUID from MCP tool calls and uses `codex queue` to send each due prompt
+    to that thread as a new user message.
   - In **Antigravity (`agy`)**, `agent-cron` discovers the parent `agy` process's active `conversationId` and delivers
     reactively via `~/.gemini/antigravity-cli/bin/agentapi send-message --title=agent-cron <conversationId> <body>`.
 - **No expiry.** Jobs live in a SQLite store on disk until you remove them. A schedule set up months ago keeps firing.
 - **Survives restarts.** Close the session, reboot, come back: the jobs are still there, and anything missed while
   nothing was running is handled by a clear catch-up rule instead of a flood or a silent gap.
-- **Shared groups across agents.** Jobs belong to a group. Each session has a private group, and Claude Code and
+- **Shared groups across agents.** Jobs belong to a group. Each session has a private group, and Claude Code, Codex and
   Antigravity sessions can share named groups: exactly one session fires each group at a time, and another takes over
   within a tick when it exits.
 
@@ -24,7 +26,7 @@ macOS and Linux are supported. Windows is best effort (see [Limitations](#limita
 
 ## Install
 
-### CLI (recommended for both Claude Code and Antigravity)
+### CLI
 
 ```bash
 uv tool install git+https://github.com/SnakeO/agent-cron
@@ -47,6 +49,24 @@ claude mcp add agent-cron --scope user -- agent-cron mcp
 
 Then start a new Claude Code session (a running session doesn't load servers added after it started). `/mcp` should list
 `agent-cron` as connected.
+
+### Codex
+
+Use a local Codex CLI with `codex queue --help` available. With the CLI installed above, register the server:
+
+```bash
+codex mcp add agent-cron --env AGENT_CRON_HOST=codex -- agent-cron mcp
+```
+
+Open or resume a thread and ask Codex to call agent-cron's `status`. The first tool call activates scheduling for
+that thread. Check that `this_session.delivery.transport` is `codex-queue`, `available` is true, and
+`this_session.session` is the thread UUID. After restarting the MCP server, call a tool again to reactivate the
+thread's saved jobs and group bindings. A `sent` run means Codex accepted the prompt into its queue. A busy thread
+can process it after its current turn.
+
+If the server needs a particular Codex executable, add `--env CODEX_CLI_PATH=/absolute/path/to/codex` when
+registering. If you use a custom `CODEX_HOME`, also pass that directory to the server so the queue uses the same
+thread store. Remove the registration with `codex mcp remove agent-cron`.
 
 ### Antigravity (`agy`)
 
@@ -129,14 +149,13 @@ A delivered prompt looks like this:
 (Optional, when finished: agent-cron's report tool with run_id=7 and status ok, failed or skipped records the outcome.)
 ```
 
-Prompts arrive even while the session is busy (mid-turn), using Claude Code's peer message delivery or Antigravity's
-reactive `agentapi send-message` wakeup.
+Claude Code and Antigravity accept prompts mid-turn. Codex processes queued messages in a subsequent turn.
 
 ## Groups
 
-- **Private (default).** Each session gets a group of its own, named after Claude Code's session id or Antigravity's
-  conversation id (`session-0f0e0d0caaaa`). Jobs you add without naming a group go there and only that session fires
-  them. A session that comes back with the same id gets the same group back. Without a session or conversation id,
+- **Private (default).** Each session gets a group of its own, named after its Claude Code session ID, Antigravity conversation ID
+  (`session-0f0e0d0caaaa`), or Codex thread UUID (`codex-<uuid>`). Jobs added without a group go there.
+  Only that session fires them. A session that comes back with the same id gets the same group back. Without a session or conversation id,
   sessions share the named group `default` instead (`status` shows which: `this_session.session`).
 - **Named groups.** `bind_group("team")` subscribes a session to a shared group (and makes it the default for new jobs).
   Bindings are remembered per session/conversation id. You can also bind groups for every session started from a given
@@ -206,7 +225,7 @@ conversation id) are retried.
 ## Command line
 
 ```
-agent-cron mcp                          the MCP server (started by Claude Code or Antigravity)
+agent-cron mcp                          the MCP server (started by Claude Code, Codex or Antigravity)
 agent-cron status [--json] [--prompts] [--runs N]
 agent-cron list [--group G] [--json] [--prompts]
 agent-cron history [JOB] [--group G] [--limit N] [--json]
@@ -243,7 +262,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
   }],
   "instances": [{
     "id": "...", "pid": 4242, "session": "...", "private_group": "session-0f0e0d0caaaa",
-    "transport": "unix-socket", "transport_ok": true, "version": "0.2.0",  // "unix-socket", "named-pipe", or "agy-agentapi"
+    "transport": "unix-socket", "transport_ok": true, "version": "0.2.0",  // "unix-socket", "named-pipe", "codex-queue", or "agy-agentapi"
     "bound": ["session-0f0e0d0caaaa", "team"], "owner_of": ["team"],
     "started_at": "...", "heartbeat_at": "...", "alive": true
   }],
@@ -275,7 +294,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
 |---|---|---|
 | `AGENT_CRON_HOME` | per OS, above | where the store and lock files live (fallback: `CLAUDE_CRON_HOME`) |
 | `AGENT_CRON_GROUP` | none | named groups to bind at start, comma-separated; first is default (fallback: `CLAUDE_CRON_GROUP`) |
-| `AGENT_CRON_HOST` | auto | force host transport: `claude` or `agy` (auto-detects Claude socket first, then Antigravity) |
+| `AGENT_CRON_HOST` | auto | select `claude`, `agy`, or `codex`; set `codex` in the Codex MCP registration |
 | `AGENT_CRON_TICK` | `15` | seconds between checks; a job falling due wakes it sooner (fallback: `CLAUDE_CRON_TICK`) |
 | `AGENT_CRON_GRACE` | `300` | seconds late that still count as on time (fallback: `CLAUDE_CRON_GRACE`) |
 | `AGENT_CRON_RETRY` | `30` | seconds before retrying a `NotSent` delivery (fallback: `CLAUDE_CRON_RETRY`) |
@@ -286,7 +305,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
 
 ## Limitations
 
-- **Delivery needs a running session.** Prompts are delivered only while some Claude Code or Antigravity session that
+- **Delivery needs a running session.** Prompts are delivered only while a Claude Code, Codex or Antigravity session that
   has bound the job's group is running `agent-cron`. With none running, due jobs wait and the catch-up rule applies when
   one starts.
 - **Groups are not security.** They keep sessions from stepping on each other; anything running as your user can read
@@ -298,7 +317,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
   - In Antigravity, `agent-cron` locates the parent `agy` process's open conversation files (`lsof` on macOS,
     `/proc/<pid>/fd` on Linux, or `cache/last_conversations.json` and `presence/*.lock`) and runs `agentapi
     send-message`. Either host could change its internal delivery mechanism in a future release.
-- **Mid-turn delivery.** A prompt arrives as soon as it is due, even while the session is working on something else.
+- **Mid-turn delivery.** Claude Code and Antigravity can receive prompts mid-turn. Codex queues them for a subsequent turn.
 - **Private groups follow the session/conversation id.** Jobs in a private group keep their schedule but fire only when
   that session or conversation is active again. Use a named group for anything that should outlive one session.
 - **Windows (best effort).** Claude Code delivery writes to the session's named pipe with the token, but status frames

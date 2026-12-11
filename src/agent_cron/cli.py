@@ -1,6 +1,6 @@
 """The `agent-cron` command (also installed as `claude-cron`).
 
-    agent-cron mcp                          the stdio MCP server (started by Claude Code or Antigravity)
+    agent-cron mcp                          the stdio MCP server (started by Claude Code, Codex or Antigravity)
     agent-cron status [--json] [--prompts]  read-only snapshot (schema "agent-cron.status/1")
     agent-cron list [--group G] [--json]
     agent-cron history [JOB] [--group G] [--limit N] [--json]
@@ -136,11 +136,11 @@ def _job_cmd(a, fn) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent-cron",
-                                description="Scheduled prompts for Claude Code and Antigravity (agy) sessions.")
+                                description="Scheduled prompts for Claude Code, Codex and Antigravity (agy) sessions.")
     p.add_argument("--version", action="version", version=f"agent-cron {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("mcp", help="run the stdio MCP server (Claude Code or Antigravity starts this)")
+    sub.add_parser("mcp", help="run the stdio MCP server (Claude Code, Codex or Antigravity starts this)")
     sub.add_parser("home", help="print where the store lives")
     sub.add_parser("version", help="print the version")
 
