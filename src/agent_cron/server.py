@@ -1,4 +1,4 @@
-"""`agent-cron mcp`: the stdio MCP server a Claude Code or Antigravity (agy) session starts for itself."""
+"""`agent-cron mcp`: the stdio MCP server for scheduled prompts."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import os
 import signal
 import sys
 from collections.abc import Mapping
+from contextlib import ExitStack
+from contextvars import ContextVar
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -17,18 +19,18 @@ from .clock import Clock, FileClock, SystemClock
 from .engine import DEFAULT_GRACE, DEFAULT_RETRY, DEFAULT_TICK, Engine, identity_from_env
 from .schedule import ScheduleError
 from .store import Store, StoreError
-from .transport import from_env
+from .transport import CodexTransport, HOST_ENV, Transport, from_env
 
 log = logging.getLogger("agent_cron")
 
 INSTRUCTIONS = """\
-agent-cron runs scheduled prompts into this session (Claude Code or Antigravity). A due job arrives as a message
+agent-cron runs scheduled prompts into this session (Claude Code, Codex or Antigravity). A due job arrives as a message
 from "agent-cron" that starts with a header like "[agent-cron team/daily-report run 42, scheduled 2026-12-10 09:00 CST]",
 followed by the job's prompt: do what it asks. When you finish, you may record the outcome with
 report(run_id, status, result).
 
 Jobs live in groups. This session has a private group of its own; named groups (bind_group, or AGENT_CRON_GROUP in
-the environment) are shared across Claude Code and Antigravity sessions, and exactly one session at a time fires each
+the environment) are shared across Claude Code, Codex and Antigravity sessions, and exactly one session at a time fires each
 group. Only groups this session has bound can be changed from here; status shows every group.
 
 Schedules are five-field cron in an IANA time zone (this machine's by default), or a one-shot ISO 8601 time with an
@@ -55,13 +57,14 @@ def _env_float(env: Mapping[str, str], *names: str, default: float) -> float:
         return default
 
 
-def make_engine(env: Mapping[str, str] | None = None) -> Engine:
+def make_engine(env: Mapping[str, str] | None = None, *, transport: Transport | None = None) -> Engine:
     explicit = env is not None
     effective = os.environ if env is None else env
     clock_file = _env_get(effective, "AGENT_CRON_TEST_CLOCK_FILE", "CLAUDE_CRON_TEST_CLOCK_FILE")
     clock: Clock = FileClock(clock_file) if clock_file else SystemClock()
     store = Store(base=paths.home(effective), clock=clock)
-    transport = from_env(effective if explicit else None)
+    if transport is None:
+        transport = from_env(effective if explicit else None)
     ident = identity_from_env(effective, transport=transport)
     return Engine(store, transport, ident, clock,
                   tick=_env_float(effective, "AGENT_CRON_TICK", "CLAUDE_CRON_TICK", default=DEFAULT_TICK),
@@ -69,25 +72,25 @@ def make_engine(env: Mapping[str, str] | None = None) -> Engine:
                   retry=_env_float(effective, "AGENT_CRON_RETRY", "CLAUDE_CRON_RETRY", default=DEFAULT_RETRY))
 
 
-def build_server(engine: Engine) -> MCPServer:
+def build_server(current: ContextVar[Engine]) -> MCPServer:
     server = MCPServer("agent-cron", instructions=INSTRUCTIONS, version=__version__)
-    store = engine.store
 
     def fail(e: Exception):
         raise ToolError(str(e)) from e
 
     def bound() -> list[str]:
-        return sorted(engine.bound)
+        return sorted(current.get().bound)
 
     def need_bound(group: str) -> str:
         group = schedule.check_group(group)
-        if group not in engine.bound:
+        if group not in current.get().bound:
             raise ToolError(f'this session hasn\'t bound group "{group}"; bind_group("{group}") first')
         return group
 
     def mine(ref: str) -> dict:
+        engine = current.get()
         try:
-            job = store.resolve(ref, groups=bound(), default_group=engine.default_group)
+            job = engine.store.resolve(ref, groups=bound(), default_group=engine.default_group)
         except (StoreError, ScheduleError) as e:
             fail(e)
         need_bound(job["group"])
@@ -100,10 +103,11 @@ def build_server(engine: Engine) -> MCPServer:
         """Add a scheduled prompt. Give `cron` (five fields, e.g. "41 * * * *") or `at` (one-shot ISO 8601 with an
         offset, e.g. "2026-12-24T09:00-06:00"). `timezone` is an IANA name (default: this machine's). `group`
         defaults to this session's default group. The prompt is stored and sent verbatim."""
+        engine = current.get()
         try:
             g = need_bound(group) if group else engine.default_group
             sched = schedule.make(cron=cron, at=at, tz=timezone)
-            job = store.add_job(g, name, prompt, sched, catchup=catchup, enabled=enabled, note=note, meta=meta)
+            job = engine.store.add_job(g, name, prompt, sched, catchup=catchup, enabled=enabled, note=note, meta=meta)
         except (StoreError, ScheduleError) as e:
             fail(e)
         engine.wake()
@@ -116,6 +120,7 @@ def build_server(engine: Engine) -> MCPServer:
                enabled: bool | None = None) -> dict:
         """Change a job (id, "group/name", or name). Pass `expected_revision` (from list) so a change made in the
         meantime is refused instead of overwritten. Any change bumps the revision and cancels unsent runs."""
+        engine = current.get()
         cur = mine(job)
         changes: dict = {}
         try:
@@ -138,7 +143,7 @@ def build_server(engine: Engine) -> MCPServer:
                 changes["note"] = note
             if meta is not None:
                 changes["meta"] = meta
-            out = store.update_job(cur["id"], changes, expected_revision=expected_revision)
+            out = engine.store.update_job(cur["id"], changes, expected_revision=expected_revision)
         except (StoreError, ScheduleError) as e:
             fail(e)
         engine.wake()
@@ -149,7 +154,7 @@ def build_server(engine: Engine) -> MCPServer:
         """Delete a job. Its unsent runs are cancelled; its history stays."""
         cur = mine(job)
         try:
-            return {"removed": store.remove_job(cur["id"], expected_revision=expected_revision)}
+            return {"removed": current.get().store.remove_job(cur["id"], expected_revision=expected_revision)}
         except StoreError as e:
             fail(e)
 
@@ -158,16 +163,17 @@ def build_server(engine: Engine) -> MCPServer:
         """Stop a job firing until resume. Unsent scheduled runs are cancelled."""
         cur = mine(job)
         try:
-            return store.update_job(cur["id"], {"enabled": False})
+            return current.get().store.update_job(cur["id"], {"enabled": False})
         except StoreError as e:
             fail(e)
 
     @server.tool()
     def resume(job: str) -> dict:
         """Start a paused job again from its next future time (what was missed while paused isn't sent)."""
+        engine = current.get()
         cur = mine(job)
         try:
-            out = store.update_job(cur["id"], {"enabled": True})
+            out = engine.store.update_job(cur["id"], {"enabled": True})
         except StoreError as e:
             fail(e)
         engine.wake()
@@ -177,6 +183,7 @@ def build_server(engine: Engine) -> MCPServer:
     def run_now(job: str, retry_of: int | None = None, idempotency_key: str | None = None) -> dict:
         """Send a job's prompt now, as a manual run that leaves the schedule alone. `retry_of` names a run to
         send again (for one marked "unknown"); `idempotency_key` makes a repeated call return the first run."""
+        engine = current.get()
         cur = mine(job)
         try:
             run = engine.run_now(cur["id"], retry_of=retry_of, idempotency_key=idempotency_key)
@@ -191,6 +198,7 @@ def build_server(engine: Engine) -> MCPServer:
     def list_jobs(group: str | None = None, include_prompts: bool = False) -> dict:
         """Jobs in this session's bound groups (or one `group`; "*" for every group). Full prompts only on
         request, and only for bound groups."""
+        engine = current.get()
         try:
             if group == "*":
                 groups = None
@@ -198,14 +206,14 @@ def build_server(engine: Engine) -> MCPServer:
                 groups = [schedule.check_group(group)]
             else:
                 groups = bound()
-            jobs = store.list_jobs(groups, include_prompt=include_prompts)
+            jobs = engine.store.list_jobs(groups, include_prompt=include_prompts)
         except (StoreError, ScheduleError) as e:
             fail(e)
         if include_prompts:
             for j in jobs:
                 if j["group"] not in engine.bound:
                     j.pop("prompt", None)
-        last = store.last_runs()
+        last = engine.store.last_runs()
         for j in jobs:
             j["last_run"] = last.get(j["id"])
         return {"jobs": jobs, **engine.groups_info()}
@@ -214,7 +222,8 @@ def build_server(engine: Engine) -> MCPServer:
     def status_tool(runs: int = 10) -> dict:
         """Delivery health, this session's groups, every group's owner and subscribers, next due times and
         recent runs."""
-        snap = status.build(store, runs=max(0, min(runs, 200)))
+        engine = current.get()
+        snap = status.build(engine.store, runs=max(0, min(runs, 200)))
         snap["this_session"] = engine.describe()
         return snap
 
@@ -223,7 +232,7 @@ def build_server(engine: Engine) -> MCPServer:
         """Subscribe this session to a named group: it can then manage the group's jobs, and fires them while no
         other session holds the group. Remembered for this session id across restarts."""
         try:
-            return engine.bind(name, make_default=make_default)
+            return current.get().bind(name, make_default=make_default)
         except (StoreError, ScheduleError) as e:
             fail(e)
 
@@ -231,7 +240,7 @@ def build_server(engine: Engine) -> MCPServer:
     def unbind_group(name: str) -> dict:
         """Stop serving a named group (another subscriber takes over firing it)."""
         try:
-            return engine.unbind(name)
+            return current.get().unbind(name)
         except (StoreError, ScheduleError) as e:
             fail(e)
 
@@ -239,21 +248,22 @@ def build_server(engine: Engine) -> MCPServer:
     def report(run_id: int, status: Literal["ok", "failed", "skipped"], result: str = "") -> dict:
         """Record how a delivered run went (optional). Dashboards show this instead of "sent"."""
         try:
-            return store.report(run_id, status, result, groups=bound())
+            return current.get().store.report(run_id, status, result, groups=bound())
         except StoreError as e:
             fail(e)
 
     @server.tool()
     def history(job: str | None = None, group: str | None = None, limit: int = 20) -> dict:
         """Recent runs, newest first: one job's, one group's, or those of this session's bound groups."""
+        engine = current.get()
         try:
             if job:
-                cur = store.resolve(job, groups=bound(), default_group=engine.default_group)
-                runs = store.history(job_id=cur["id"], limit=limit)
+                cur = engine.store.resolve(job, groups=bound(), default_group=engine.default_group)
+                runs = engine.store.history(job_id=cur["id"], limit=limit)
             elif group:
-                runs = store.history(groups=[schedule.check_group(group)], limit=limit)
+                runs = engine.store.history(groups=[schedule.check_group(group)], limit=limit)
             else:
-                runs = store.history(groups=bound(), limit=limit)
+                runs = engine.store.history(groups=bound(), limit=limit)
         except (StoreError, ScheduleError) as e:
             fail(e)
         return {"runs": runs}
@@ -269,15 +279,51 @@ def _exit_on_term() -> None:
         pass
 
 
+def _route_codex_calls(server: MCPServer, current: ContextVar[Engine], cleanup: ExitStack) -> None:
+    """Bind each tool call to its thread. Its scheduler stays active between calls until stdio closes."""
+    engines: dict[str, Engine] = {}
+
+    async def route_thread(ctx, call_next):
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        meta = (ctx.params or {}).get("_meta") or {}
+        turn = meta.get("x-codex-turn-metadata") or {}
+        thread_id = meta.get("threadId") or (turn.get("thread_id") if isinstance(turn, dict) else None)
+        if not isinstance(thread_id, str):
+            return {"isError": True, "content": [{"type": "text", "text": "Missing Codex thread ID in tool metadata"}]}
+        thread_id = thread_id.lower()
+        if thread_id not in engines:
+            try:
+                transport = CodexTransport(os.environ.get("CODEX_CLI_PATH") or "codex", thread_id)
+            except ValueError as e:
+                return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
+            engine = make_engine(transport=transport)
+            engine.start()
+            cleanup.callback(engine.stop)
+            engines[thread_id] = engine
+        token = current.set(engines[thread_id])
+        try:
+            return await call_next(ctx)
+        finally:
+            current.reset(token)
+
+    server.middleware.append(route_thread)
+
+
 def main() -> None:
     level = (_env_get(os.environ, "AGENT_CRON_LOG_LEVEL", "CLAUDE_CRON_LOG_LEVEL") or "WARNING").upper()
     logging.basicConfig(stream=sys.stderr, level=level, format="agent-cron %(levelname)s %(message)s")
     _exit_on_term()
-    engine = make_engine()
-    engine.start()
-    if not engine.transport.available:
-        log.warning("delivery unavailable: %s", engine.transport.reason)
-    try:
-        build_server(engine).run("stdio")
-    finally:
-        engine.stop()
+    current = ContextVar[Engine]("agent_cron_engine")
+    server = build_server(current)
+    with ExitStack() as cleanup:
+        if os.environ.get(HOST_ENV, "").strip().lower() == "codex":
+            _route_codex_calls(server, current, cleanup)
+        else:
+            engine = make_engine()
+            engine.start()
+            cleanup.callback(engine.stop)
+            current.set(engine)
+            if not engine.transport.available:
+                log.warning("delivery unavailable: %s", engine.transport.reason)
+        server.run("stdio")

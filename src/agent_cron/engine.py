@@ -1,6 +1,6 @@
 """The scheduler that runs inside each agent-cron MCP server.
 
-Every Claude Code or Antigravity (agy) session starts its own agent-cron process. Each one:
+Each participating agent session has a scheduler that:
 - binds groups: its session's private group, any named in AGENT_CRON_GROUP (or CLAUDE_CRON_GROUP), and any bound
   with bind_group;
 - for each bound group, tries an exclusive, non-blocking OS lock. The holder is the group's one firer and delivers
@@ -32,7 +32,7 @@ from .clock import Clock, parse_iso
 from .locks import FileLock
 from .schedule import check_group, count_between, latest_at_or_before, next_after
 from .store import Store, StoreError, schedule_of
-from .transport import MaybeSent, NotSent, StatusFrame, Transport
+from .transport import CodexTransport, MaybeSent, NotSent, StatusFrame, Transport
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +69,10 @@ def identity_from_env(env: Mapping[str, str] | None = None, *, transport: Transp
         or ((transport.session_id or "").strip() if transport is not None else "")
         or None
     )
-    if session:
+    if isinstance(transport, CodexTransport):
+        session = transport.session_id
+        private = f"codex-{session}"
+    elif session:
         private = "session-" + (re.sub(r"[^a-z0-9]", "", session.lower())[:12] or "x")
     else:
         private = FALLBACK_GROUP
@@ -81,7 +84,7 @@ def identity_from_env(env: Mapping[str, str] | None = None, *, transport: Transp
         if part.strip():
             groups.append(check_group(part))
     pid = os.getpid()
-    return Identity(instance_id=f"{pid}-{int(time.time() * 1000):x}", pid=pid, session=session,
+    return Identity(instance_id=f"{pid}-{uuid.uuid4().hex}", pid=pid, session=session,
                     private_group=private, env_groups=groups)
 
 

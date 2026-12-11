@@ -97,9 +97,9 @@ def build(store: Store, *, include_prompts: bool = False, runs: int = 20, alive_
     if deliverable:
         reason = None
     elif live:
-        reason = "the running agent-cron servers have no messaging endpoint from Claude Code or Antigravity"
+        reason = "the running agent-cron servers have no messaging endpoint from Claude Code, Codex or Antigravity"
     else:
-        reason = "no Claude Code or Antigravity session is running agent-cron right now; due jobs wait (catch-up rules apply)"
+        reason = "no Claude Code, Codex or Antigravity session is running agent-cron right now; due jobs wait (catch-up rules apply)"
     return {
         "schema": SCHEMA,
         "version": __version__,
