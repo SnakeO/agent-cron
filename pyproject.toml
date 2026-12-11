@@ -1,18 +1,17 @@
 [project]
-name = "claude-cron"
-version = "0.1.0"
-description = "Scheduled prompts for Claude Code sessions: an MCP server that delivers cron jobs into the session that started it."
+name = "agent-cron"
+version = "0.2.0"
+description = "Scheduled prompts for Claude Code and Antigravity (agy) sessions: an MCP server that delivers cron jobs into the session that started it."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "SnakeO" }]
-keywords = ["cron", "scheduler", "mcp", "claude-code"]
+keywords = ["cron", "scheduler", "mcp", "claude-code", "antigravity", "agy"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
-    "Programming Language :: Python :: 3",
 ]
 dependencies = [
     "mcp>=2.0,<3",
@@ -22,10 +21,11 @@ dependencies = [
 ]
 
 [project.scripts]
-claude-cron = "claude_cron.cli:main"
+agent-cron = "agent_cron.cli:main"
+claude-cron = "agent_cron.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/SnakeO/claude-cron"
+Homepage = "https://github.com/SnakeO/agent-cron"
 
 [dependency-groups]
 dev = ["pytest>=8"]
@@ -35,7 +35,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/claude_cron"]
+packages = ["src/agent_cron"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

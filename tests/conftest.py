@@ -8,10 +8,10 @@ from datetime import datetime
 
 import pytest
 
-from claude_cron.clock import UTC, FakeClock
-from claude_cron.engine import Engine, Identity
-from claude_cron.store import Store
-from claude_cron.transport import MaybeSent, NotSent, Transport
+from agent_cron.clock import UTC, FakeClock
+from agent_cron.engine import Engine, Identity
+from agent_cron.store import Store
+from agent_cron.transport import MaybeSent, NotSent, Transport
 
 HAS_UNIX = hasattr(socket, "AF_UNIX") and os.name != "nt"
 needs_unix = pytest.mark.skipif(not HAS_UNIX, reason="needs Unix domain sockets")
@@ -95,7 +95,7 @@ def short_dir():
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    """Tests never see the real session's endpoint (or any claude-cron setting from outside)."""
+    """Tests never see the real session's endpoint (or any agent-cron / claude-cron setting from outside)."""
     for name in list(os.environ):
-        if name.startswith(("CLAUDE_CODE_", "CLAUDE_CRON_")):
+        if name.startswith(("CLAUDE_CODE_", "CLAUDE_CRON_", "AGENT_CRON_", "AGY_")) or name == "AGENTAPI_BIN":
             monkeypatch.delenv(name, raising=False)

@@ -1,4 +1,4 @@
-"""`claude-cron mcp`: the stdio MCP server one Claude Code session starts for itself."""
+"""`agent-cron mcp`: the stdio MCP server a Claude Code or Antigravity (agy) session starts for itself."""
 
 from __future__ import annotations
 
@@ -6,28 +6,30 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import __version__, schedule, status
+from . import __version__, paths, schedule, status
 from .clock import Clock, FileClock, SystemClock
-from .engine import DEFAULT_GRACE, DEFAULT_TICK, Engine, identity_from_env
+from .engine import DEFAULT_GRACE, DEFAULT_RETRY, DEFAULT_TICK, Engine, identity_from_env
 from .schedule import ScheduleError
 from .store import Store, StoreError
 from .transport import from_env
 
-log = logging.getLogger("claude_cron")
+log = logging.getLogger("agent_cron")
 
 INSTRUCTIONS = """\
-claude-cron runs scheduled prompts into this session. A due job arrives as a message from "claude-cron" that starts
-with a header like "[claude-cron team/daily-report run 42, scheduled 2026-12-10 09:00 CST]", followed by the job's
-prompt: do what it asks. When you finish, you may record the outcome with report(run_id, status, result).
+agent-cron runs scheduled prompts into this session (Claude Code or Antigravity). A due job arrives as a message
+from "agent-cron" that starts with a header like "[agent-cron team/daily-report run 42, scheduled 2026-12-10 09:00 CST]",
+followed by the job's prompt: do what it asks. When you finish, you may record the outcome with
+report(run_id, status, result).
 
-Jobs live in groups. This session has a private group of its own; named groups (bind_group, or CLAUDE_CRON_GROUP in
-the environment) are shared, and exactly one session at a time fires each group. Only groups this session has bound
-can be changed from here; status shows every group.
+Jobs live in groups. This session has a private group of its own; named groups (bind_group, or AGENT_CRON_GROUP in
+the environment) are shared across Claude Code and Antigravity sessions, and exactly one session at a time fires each
+group. Only groups this session has bound can be changed from here; status shows every group.
 
 Schedules are five-field cron in an IANA time zone (this machine's by default), or a one-shot ISO 8601 time with an
 offset. Catch-up: "once" sends one prompt for the latest missed occurrence; "skip" records the gap and waits for the
@@ -35,26 +37,40 @@ next one (default: once for daily or slower, skip for faster).
 """
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_get(env: Mapping[str, str], *names: str) -> str | None:
+    for name in names:
+        val = env.get(name)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _env_float(env: Mapping[str, str], *names: str, default: float) -> float:
+    raw = _env_get(env, *names)
+    if raw is None:
+        return default
     try:
-        return float(os.environ.get(name, default))
+        return float(raw)
     except ValueError:
         return default
 
 
-def make_engine(env=None) -> Engine:
-    env = os.environ if env is None else env
-    clock_file = env.get("CLAUDE_CRON_TEST_CLOCK_FILE")
+def make_engine(env: Mapping[str, str] | None = None) -> Engine:
+    explicit = env is not None
+    effective = os.environ if env is None else env
+    clock_file = _env_get(effective, "AGENT_CRON_TEST_CLOCK_FILE", "CLAUDE_CRON_TEST_CLOCK_FILE")
     clock: Clock = FileClock(clock_file) if clock_file else SystemClock()
-    store = Store(clock=clock)
-    return Engine(store, from_env(env), identity_from_env(env), clock,
-                  tick=_env_float("CLAUDE_CRON_TICK", DEFAULT_TICK),
-                  grace=_env_float("CLAUDE_CRON_GRACE", DEFAULT_GRACE),
-                  retry=_env_float("CLAUDE_CRON_RETRY", 30.0))
+    store = Store(base=paths.home(effective), clock=clock)
+    transport = from_env(effective if explicit else None)
+    ident = identity_from_env(effective, transport=transport)
+    return Engine(store, transport, ident, clock,
+                  tick=_env_float(effective, "AGENT_CRON_TICK", "CLAUDE_CRON_TICK", default=DEFAULT_TICK),
+                  grace=_env_float(effective, "AGENT_CRON_GRACE", "CLAUDE_CRON_GRACE", default=DEFAULT_GRACE),
+                  retry=_env_float(effective, "AGENT_CRON_RETRY", "CLAUDE_CRON_RETRY", default=DEFAULT_RETRY))
 
 
 def build_server(engine: Engine) -> MCPServer:
-    server = MCPServer("claude-cron", instructions=INSTRUCTIONS, version=__version__)
+    server = MCPServer("agent-cron", instructions=INSTRUCTIONS, version=__version__)
     store = engine.store
 
     def fail(e: Exception):
@@ -254,8 +270,8 @@ def _exit_on_term() -> None:
 
 
 def main() -> None:
-    logging.basicConfig(stream=sys.stderr, level=os.environ.get("CLAUDE_CRON_LOG_LEVEL", "WARNING").upper(),
-                        format="claude-cron %(levelname)s %(message)s")
+    level = (_env_get(os.environ, "AGENT_CRON_LOG_LEVEL", "CLAUDE_CRON_LOG_LEVEL") or "WARNING").upper()
+    logging.basicConfig(stream=sys.stderr, level=level, format="agent-cron %(levelname)s %(message)s")
     _exit_on_term()
     engine = make_engine()
     engine.start()

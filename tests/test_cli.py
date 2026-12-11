@@ -6,9 +6,9 @@ import sys
 import pytest
 
 
-def cli(home, *args, stdin=None, check=True):
-    env = {**os.environ, "CLAUDE_CRON_HOME": str(home)}
-    p = subprocess.run([sys.executable, "-m", "claude_cron", *args], input=stdin, capture_output=True, text=True,
+def cli(home, *args, stdin=None, check=True, env_var="AGENT_CRON_HOME"):
+    env = {**os.environ, env_var: str(home)}
+    p = subprocess.run([sys.executable, "-m", "agent_cron", *args], input=stdin, capture_output=True, text=True,
                        env=env)
     if check and p.returncode != 0:
         raise AssertionError(f"{args} failed: {p.stderr}")
@@ -22,9 +22,15 @@ def js(home, *args, **kw):
 def test_status_on_a_missing_store_creates_nothing(tmp_path):
     home = tmp_path / "nothing-here"
     snap = js(home, "status", "--json")
-    assert snap["schema"] == "claude-cron.status/1"
+    assert snap["schema"] == "agent-cron.status/1"
     assert snap["store"]["exists"] is False and snap["delivery"]["available"] is False
     assert not home.exists()
+
+
+def test_legacy_claude_cron_home_env_still_works(tmp_path):
+    home = tmp_path / "legacy-home"
+    out = cli(home, "home", env_var="CLAUDE_CRON_HOME").stdout.strip()
+    assert out == str(home)
 
 
 def test_add_upsert_is_idempotent_and_status_hides_prompts(tmp_path):

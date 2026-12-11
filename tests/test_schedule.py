@@ -3,9 +3,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from claude_cron import schedule
-from claude_cron.clock import UTC
-from claude_cron.schedule import ScheduleError, count_between, default_catchup, latest_at_or_before, next_after
+from agent_cron import schedule
+from agent_cron.clock import UTC
+from agent_cron.schedule import ScheduleError, count_between, default_catchup, latest_at_or_before, next_after
 
 CHI = ZoneInfo("America/Chicago")
 

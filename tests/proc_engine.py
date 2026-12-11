@@ -1,4 +1,4 @@
-"""A claude-cron engine in its own process, for multi-process tests.
+"""An agent-cron engine in its own process, for multi-process tests.
 
     python proc_engine.py HOME GROUPS CLOCK_FILE OUT_FILE NAME
 
@@ -10,10 +10,10 @@ import json
 import os
 import sys
 
-from claude_cron.clock import FileClock
-from claude_cron.engine import Engine, Identity
-from claude_cron.store import Store
-from claude_cron.transport import Transport
+from agent_cron.clock import FileClock
+from agent_cron.engine import Engine, Identity
+from agent_cron.store import Store
+from agent_cron.transport import Transport
 
 
 class FileTransport(Transport):

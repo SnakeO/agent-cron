@@ -1,4 +1,4 @@
-"""The store: SQLite in WAL mode, one file per user, shared by every claude-cron process.
+"""The store: SQLite in WAL mode, one file per user, shared by every agent-cron process.
 
 Tables: groups, jobs (full prompt verbatim, schedule, revision, next due time), runs (one row per scheduled
 occurrence or manual run, with its delivery state and the session's report), instances and bindings (who is
@@ -230,7 +230,7 @@ class Store:
     def _connect(self) -> sqlite3.Connection:
         if self.readonly:
             if not self.path.exists():
-                raise NotFound(f"no claude-cron store at {self.path}")
+                raise NotFound(f"no agent-cron store at {self.path}")
             conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=10,
                                    isolation_level=None, check_same_thread=False)
         else:
@@ -276,8 +276,8 @@ class Store:
                     row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                     version = int(row["value"]) if row else 0
                 if version > SCHEMA_VERSION:
-                    raise StoreError(f"the store at {self.path} is schema {version}, newer than this claude-cron "
-                                     f"knows ({SCHEMA_VERSION}): upgrade claude-cron")
+                    raise StoreError(f"the store at {self.path} is schema {version}, newer than this agent-cron "
+                                     f"knows ({SCHEMA_VERSION}): upgrade agent-cron")
                 for v in range(version + 1, SCHEMA_VERSION + 1):
                     for stmt in MIGRATIONS[v].split(";"):
                         if stmt.strip():
@@ -660,7 +660,7 @@ class Store:
         with self.tx() as conn:
             cur = conn.execute("UPDATE runs SET state = 'unknown', last_error = ?, updated_at = ? "
                                "WHERE grp = ? AND state = 'dispatching'",
-                               ("claude-cron stopped while delivering it; it may or may not have arrived "
+                               ("agent-cron stopped while delivering it; it may or may not have arrived "
                                 "(run_now with retry_of to send it again)", iso(now), group))
             return cur.rowcount
 

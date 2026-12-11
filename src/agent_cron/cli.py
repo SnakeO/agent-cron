@@ -1,13 +1,13 @@
-"""The `claude-cron` command.
+"""The `agent-cron` command (also installed as `claude-cron`).
 
-    claude-cron mcp                         the stdio MCP server (what Claude Code runs)
-    claude-cron status [--json] [--prompts] read-only snapshot (schema "claude-cron.status/1")
-    claude-cron list [--group G] [--json]
-    claude-cron history [JOB] [--group G] [--limit N] [--json]
-    claude-cron add --group G --name N (--cron EXPR | --at TIME) [--prompt TEXT | --prompt-file F | --prompt-stdin]
-                    [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
-    claude-cron remove|pause|resume JOB     (JOB: id or group/name)
-    claude-cron home                        where the store lives
+    agent-cron mcp                          the stdio MCP server (started by Claude Code or Antigravity)
+    agent-cron status [--json] [--prompts]  read-only snapshot (schema "agent-cron.status/1")
+    agent-cron list [--group G] [--json]
+    agent-cron history [JOB] [--group G] [--limit N] [--json]
+    agent-cron add --group G --name N (--cron EXPR | --at TIME) [--prompt TEXT | --prompt-file F | --prompt-stdin]
+                   [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
+    agent-cron remove|pause|resume JOB      (JOB: id or group/name)
+    agent-cron home                         where the store lives
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ def _print_json(obj) -> None:
 
 
 def _text_status(snap: dict) -> str:
-    out = [f"claude-cron {snap['version']}  store: {snap['store']['path']}"]
+    out = [f"agent-cron {snap['version']}  store: {snap['store']['path']}"]
     d = snap["delivery"]
     out.append(f"delivery: {'available' if d['available'] else 'unavailable'} "
                f"({d['live_instances']} live server{'s' if d['live_instances'] != 1 else ''})"
@@ -135,16 +135,17 @@ def _job_cmd(a, fn) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="claude-cron", description="Scheduled prompts for Claude Code sessions.")
-    p.add_argument("--version", action="version", version=f"claude-cron {__version__}")
+    p = argparse.ArgumentParser(prog="agent-cron",
+                                description="Scheduled prompts for Claude Code and Antigravity (agy) sessions.")
+    p.add_argument("--version", action="version", version=f"agent-cron {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("mcp", help="run the stdio MCP server (Claude Code starts this)")
+    sub.add_parser("mcp", help="run the stdio MCP server (Claude Code or Antigravity starts this)")
     sub.add_parser("home", help="print where the store lives")
     sub.add_parser("version", help="print the version")
 
     s = sub.add_parser("status", help="read-only snapshot of every group, job and recent run")
-    s.add_argument("--json", action="store_true", help='versioned JSON (schema "claude-cron.status/1")')
+    s.add_argument("--json", action="store_true", help='versioned JSON (schema "agent-cron.status/1")')
     s.add_argument("--prompts", action="store_true", help="include full prompt bodies")
     s.add_argument("--runs", type=int, default=20, help="how many recent runs (default 20)")
 
@@ -207,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "resume":
             return _job_cmd(a, lambda st, j: st.update_job(j["id"], {"enabled": True}))
     except (StoreError, ScheduleError, ValueError, OSError) as e:
-        print(f"claude-cron: {e}", file=sys.stderr)
+        print(f"agent-cron: {e}", file=sys.stderr)
         return 1
     return 2
 

@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from claude_cron.transport import PipeTransport, from_env
+from agent_cron.transport import PipeTransport, from_env
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
 
@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
 def test_pipe_transport_writes_auth_then_frame():
     from multiprocessing.connection import Listener
 
-    name = rf"\\.\pipe\claude-cron-test-{os.getpid()}"
+    name = rf"\\.\pipe\agent-cron-test-{os.getpid()}"
     got: list[bytes] = []
     listener = Listener(name, family="AF_PIPE")
 

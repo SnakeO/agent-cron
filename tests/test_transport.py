@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from claude_cron import schedule, transport
-from claude_cron.store import Store
-from claude_cron.transport import MAX_FRAME_BYTES, MaybeSent, NotSent, UnixTransport
+from agent_cron import schedule, transport
+from agent_cron.store import Store
+from agent_cron.transport import MAX_FRAME_BYTES, MaybeSent, NotSent, UnixTransport
 from conftest import SimulatedCrash, crash_at, make_engine, needs_unix, utc
 
 pytestmark = needs_unix
@@ -23,7 +23,7 @@ def ux(peer_path, d, token="tok-123", **kw):
 
 
 def test_frame_shape_auth_and_exact_body(short_dir):
-    body = "[claude-cron team/x run 1, scheduled now]\n\nLine one\n  indented \"quoted\" <tag> & stuff\nnaïve café 🎉\n"
+    body = "[agent-cron team/x run 1, scheduled now]\n\nLine one\n  indented \"quoted\" <tag> & stuff\nnaïve café 🎉\n"
     with fakepeer(short_dir) as peer:
         t = ux(peer.path, short_dir)
         assert t.send(body, "m-1") == []
@@ -35,7 +35,7 @@ def test_frame_shape_auth_and_exact_body(short_dir):
         assert (frame["msgV"], frame["type"], frame["priority"], frame["msg_id"]) == (1, "user", "next", "m-1")
         assert frame["from"] == "uds:" + os.path.join(short_dir, "me.sock")
         content = frame["message"]["content"]
-        assert content.startswith(f'<cross-session-message from="{frame["from"]}" from-name="claude-cron">\n')
+        assert content.startswith(f'<cross-session-message from="{frame["from"]}" from-name="agent-cron">\n')
         assert peer.bodies() == [body]
         assert b"from-mode" not in raw
         assert "🎉".encode() in raw  # UTF-8 as is, not escaped
@@ -120,7 +120,7 @@ def test_engine_delivers_and_a_held_message_is_never_resent(home, clock, short_d
         assert r["state"] == "held" and r["delivery"]["reason"] == "test says held"
         time.sleep(0.2)
         assert len(peer.frames) == 1
-        assert peer.bodies()[0].startswith("[claude-cron team/daily run 1, scheduled 2026-12-10 09:00 UTC]")
+        assert peer.bodies()[0].startswith("[agent-cron team/daily run 1, scheduled 2026-12-10 09:00 UTC]")
         eng.stop()
 
 

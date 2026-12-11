@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from claude_cron import schedule
-from claude_cron.clock import UTC, FileClock
-from claude_cron.locks import FileLock
-from claude_cron.store import Store
+from agent_cron import schedule
+from agent_cron.clock import UTC, FileClock
+from agent_cron.locks import FileLock
+from agent_cron.store import Store
 
 HERE = Path(__file__).parent
 HELPER = HERE / "proc_engine.py"
@@ -103,7 +103,7 @@ def every_minute(store, group, name="tick"):
 
 def test_lock_is_exclusive_across_processes(tmp_path):
     path = tmp_path / "x.lock"
-    code = ("import os, sys; from claude_cron.locks import FileLock; l = FileLock(sys.argv[1]); "
+    code = ("import os, sys; from agent_cron.locks import FileLock; l = FileLock(sys.argv[1]); "
             "print('locked' if l.try_acquire() else 'busy', os.getpid(), flush=True); sys.stdin.read()")
     child = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True)

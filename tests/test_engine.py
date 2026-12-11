@@ -4,9 +4,9 @@ from datetime import timedelta
 
 import pytest
 
-from claude_cron import schedule, status
-from claude_cron.store import Store, StoreError
-from claude_cron.transport import StatusFrame
+from agent_cron import schedule, status
+from agent_cron.store import Store, StoreError
+from agent_cron.transport import StatusFrame
 from conftest import FakeTransport, SimulatedCrash, crash_at, make_engine, utc
 
 
@@ -35,7 +35,7 @@ def test_fires_on_time_once_with_header_and_verbatim_prompt(store, clock, eng):
     eng.tick()
     assert len(eng.transport.sent) == 1
     body = eng.transport.sent[0][1]
-    assert body.startswith("[claude-cron team/daily run 1, scheduled 2026-12-10 09:00 UTC]\n")
+    assert body.startswith("[agent-cron team/daily run 1, scheduled 2026-12-10 09:00 UTC]\n")
     assert "\nCheck the build.\nThen report.\n" in body
     j = store.get_job(job["id"])
     assert j["next_due"] == "2026-12-11T09:00:00.000000Z"
@@ -188,8 +188,8 @@ def test_dst_in_the_engine(store, clock, eng):
         eng.tick()
         t += timedelta(minutes=20)
     sent = [b.splitlines()[0] for _, b in eng.transport.sent]
-    assert sent == ["[claude-cron team/spring run 1, scheduled 2026-03-07 02:30 CST]",
-                    "[claude-cron team/spring run 2, scheduled 2026-03-09 02:30 CDT]"]
+    assert sent == ["[agent-cron team/spring run 1, scheduled 2026-03-07 02:30 CST]",
+                    "[agent-cron team/spring run 2, scheduled 2026-03-09 02:30 CDT]"]
 
 
 def test_held_and_refused_are_never_resent(store, clock):
@@ -336,7 +336,7 @@ def test_unbinding_mid_run_waits_and_hands_over_without_a_duplicate(home, clock)
 
 
 def test_without_delivery_nothing_is_claimed_until_a_session_can_take_it(home, clock):
-    from claude_cron.transport import NullTransport
+    from agent_cron.transport import NullTransport
     blind = make_engine(Store(home, clock), NullTransport("no socket"), name="a", groups=["team"])
     add(blind.store, catchup="once")
     clock.set(utc(2026, 12, 12, 12, 0))
@@ -369,7 +369,7 @@ def test_private_group_and_bindings_persist_per_session(home, clock):
 
 
 def test_prompt_size_and_empty_prompts_are_refused(store):
-    from claude_cron.store import MAX_PROMPT_BYTES
+    from agent_cron.store import MAX_PROMPT_BYTES
     with pytest.raises(StoreError, match="limit"):
         add(store, prompt="é" * (MAX_PROMPT_BYTES // 2 + 1))
     with pytest.raises(StoreError, match="empty"):

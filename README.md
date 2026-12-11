@@ -1,121 +1,178 @@
-# claude-cron
+# agent-cron
 
-[![claude-cron: a cron job firing, its prompt landing in a Claude Code session, no expiry](docs/media/claude-cron.gif)](docs/media/claude-cron.mp4)
+[![agent-cron: a cron job firing, its prompt landing in a coding-agent session, no expiry](docs/media/claude-cron.gif)](docs/media/claude-cron.mp4)
 
 [Watch the 45 second overview](docs/media/claude-cron.mp4) (MP4, 1080p)
 
-Scheduled prompts for Claude Code sessions. claude-cron is an MCP server for Claude Code: you give it a cron
-expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your session as a message, the
-way a teammate's message would.
+Scheduled prompts for **Claude Code** and **Antigravity (`agy`)** sessions (formerly `claude-cron`). `agent-cron` is an
+MCP server: you give it a cron expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your
+session as a message.
 
-- **No approval hold.** Claude Code delivers a peer message straight into a session only when the sender is a
-  process that session started itself. Every session starts its own claude-cron server, and each server only ever
-  writes to its own parent, so its prompts arrive without an approval prompt. (A cron daemon or a LaunchAgent
-  writing to the same socket would be held for approval.)
-- **No expiry.** Jobs live in a SQLite store on disk until you remove them. A schedule set up months ago keeps
-  firing.
+- **Works in Claude Code and Antigravity (`agy`).** Every session starts its own `agent-cron` MCP server and delivers
+  straight into its parent session:
+  - In **Claude Code**, `agent-cron` writes to the session's local peer socket (or named pipe on Windows). Because the
+    session started the server itself, prompts arrive without an approval hold. (A cron daemon or LaunchAgent writing to
+    the same socket would be held for approval.)
+  - In **Antigravity (`agy`)**, `agent-cron` discovers the parent `agy` process's active `conversationId` and delivers
+    reactively via `~/.gemini/antigravity-cli/bin/agentapi send-message --title=agent-cron <conversationId> <body>`.
+- **No expiry.** Jobs live in a SQLite store on disk until you remove them. A schedule set up months ago keeps firing.
 - **Survives restarts.** Close the session, reboot, come back: the jobs are still there, and anything missed while
   nothing was running is handled by a clear catch-up rule instead of a flood or a silent gap.
-- **Groups.** Jobs belong to a group. Each session has a private group, and sessions can share named groups;
-  exactly one session fires each group at a time, and another takes over when it exits.
+- **Shared groups across agents.** Jobs belong to a group. Each session has a private group, and Claude Code and
+  Antigravity sessions can share named groups: exactly one session fires each group at a time, and another takes over
+  within a tick when it exits.
 
 macOS and Linux are supported. Windows is best effort (see [Limitations](#limitations)).
 
 ## Install
 
-```bash
-claude mcp add claude-cron --scope user -- uvx --from git+https://github.com/SnakeO/claude-cron claude-cron mcp
-```
-
-Then start a new Claude Code session (a running session doesn't load servers added after it started). `/mcp`
-should list `claude-cron` as connected.
-
-For the command line (status for dashboards, adding jobs from scripts), also install the CLI on your PATH:
+### CLI (recommended for both Claude Code and Antigravity)
 
 ```bash
-uv tool install git+https://github.com/SnakeO/claude-cron
-claude-cron status
+uv tool install git+https://github.com/SnakeO/agent-cron
+agent-cron status
 ```
 
-Both use the same store.
+Installing the CLI puts both `agent-cron` and a backward-compatible `claude-cron` alias on your PATH.
+
+### Claude Code
+
+```bash
+claude mcp add agent-cron --scope user -- uvx --from git+https://github.com/SnakeO/agent-cron agent-cron mcp
+```
+
+Or, if you installed the CLI above:
+
+```bash
+claude mcp add agent-cron --scope user -- agent-cron mcp
+```
+
+Then start a new Claude Code session (a running session doesn't load servers added after it started). `/mcp` should list
+`agent-cron` as connected.
+
+### Antigravity (`agy`)
+
+With the CLI installed (`~/.local/bin/agent-cron`), add `agent-cron` to `~/.gemini/config/mcp_config.json` (or your
+plugin's `mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "agent-cron": {
+      "command": "agent-cron",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Or without installing the CLI first:
+
+```json
+{
+  "mcpServers": {
+    "agent-cron": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/SnakeO/agent-cron", "agent-cron", "mcp"]
+    }
+  }
+}
+```
+
+Start a new `agy` session and call `status`: `this_session.delivery.transport` should be `"agy-agentapi"` with
+`available: true` and your active `conversation_id`.
+
+### Upgrading from `claude-cron`
+
+Existing `claude-cron` setups keep working without breaking:
+
+- The package installs both `agent-cron` and `claude-cron` executables.
+- All `CLAUDE_CRON_*` environment variables still work as fallbacks behind `AGENT_CRON_*`.
+- If a legacy `claude-cron/cron.db` store already exists and no `agent-cron/cron.db` exists yet, `agent-cron` uses that
+  existing store and lock directory automatically so live Claude Code and Antigravity sessions share the exact same jobs
+  and group locks.
 
 ### Uninstall
 
 ```bash
-claude mcp remove claude-cron --scope user
-uv tool uninstall claude-cron          # if you installed the CLI
-claude-cron home                       # prints the store folder; delete it to remove every job and its history
+claude mcp remove agent-cron --scope user    # Claude Code
+uv tool uninstall agent-cron                 # if you installed the CLI
+agent-cron home                              # prints the store folder; delete it to remove every job and its history
 ```
 
-The store lives in `~/Library/Application Support/claude-cron` on macOS, `$XDG_DATA_HOME/claude-cron`
-(`~/.local/share/claude-cron`) on Linux and `%LOCALAPPDATA%\claude-cron` on Windows. `CLAUDE_CRON_HOME` overrides it.
+Remove the `"agent-cron"` entry from `~/.gemini/config/mcp_config.json` if configured for Antigravity.
+
+The store lives in `~/Library/Application Support/agent-cron` on macOS, `$XDG_DATA_HOME/agent-cron`
+(`~/.local/share/agent-cron`) on Linux and `%LOCALAPPDATA%\agent-cron` on Windows (falling back to the legacy
+`claude-cron` folder when a `cron.db` already exists there). `AGENT_CRON_HOME` (or `CLAUDE_CRON_HOME`) overrides it.
 
 ## How it works
 
 ```
-Claude Code session A ──starts──▶ claude-cron (A) ─┐
-Claude Code session B ──starts──▶ claude-cron (B) ─┼──▶ one SQLite store (jobs, runs, groups)
-                                                   │    one lock file per group
-claude-cron (A) holds group "team"'s lock ─────────┘
-   at 09:00 it writes "[claude-cron team/standup run 7, ...]" + the prompt into session A only
+Claude Code session A ──starts──▶ agent-cron (A) ─┐
+Antigravity session B ──starts──▶ agent-cron (B) ─┼──▶ one SQLite store (jobs, runs, groups)
+                                                  │    one lock file per group
+agent-cron (A) holds group "team"'s lock ─────────┘
+   at 09:00 it delivers "[agent-cron team/standup run 7, ...]" + the prompt into session A only
+   if session A exits, agent-cron (B) acquires the lock within 15s and delivers the next run into session B
 ```
 
-Each server binds groups, then tries an exclusive, non-blocking OS file lock for each one (`flock` on macOS and
-Linux, `msvcrt.locking` on Windows). The holder is that group's one firer; the others stand by. The OS releases the
-lock when the holder exits or crashes, and a standby takes over within a tick (15 seconds).
+Each server binds groups, then tries an exclusive, non-blocking OS file lock for each one (`flock` on macOS and Linux,
+`msvcrt.locking` on Windows). The holder is that group's one firer; the others stand by. The OS releases the lock when
+the holder exits or crashes, and a standby takes over within a tick (15 seconds).
 
 A delivered prompt looks like this:
 
 ```
-[claude-cron team/standup run 7, scheduled 2026-12-10 09:00 CST]
+[agent-cron team/standup run 7, scheduled 2026-12-10 09:00 CST]
 
 <your prompt, verbatim>
 
-(Optional, when finished: claude-cron's report tool with run_id=7 and status ok, failed or skipped records the outcome.)
+(Optional, when finished: agent-cron's report tool with run_id=7 and status ok, failed or skipped records the outcome.)
 ```
 
-Prompts arrive even while the session is busy (mid-turn), the same way peer messages do.
+Prompts arrive even while the session is busy (mid-turn), using Claude Code's peer message delivery or Antigravity's
+reactive `agentapi send-message` wakeup.
 
 ## Groups
 
-- **Private (default).** Each session gets a group of its own, named after Claude Code's session id
-  (`session-0f0e0d0caaaa`). Jobs you add without naming a group go there and only that session fires them. A
-  session that comes back with the same session id gets the same group back. If Claude Code doesn't pass a
-  session id to its MCP servers, sessions share the named group `default` instead (`status` shows which:
-  `this_session.session`).
-- **Named groups.** `bind_group("team")` subscribes a session to a shared group (and makes it the default for new
-  jobs). Bindings are remembered per session id. You can also bind groups for every session started from a given
-  environment with `CLAUDE_CRON_GROUP=team` (comma-separated for several; the first is the default).
+- **Private (default).** Each session gets a group of its own, named after Claude Code's session id or Antigravity's
+  conversation id (`session-0f0e0d0caaaa`). Jobs you add without naming a group go there and only that session fires
+  them. A session that comes back with the same id gets the same group back. Without a session or conversation id,
+  sessions share the named group `default` instead (`status` shows which: `this_session.session`).
+- **Named groups.** `bind_group("team")` subscribes a session to a shared group (and makes it the default for new jobs).
+  Bindings are remembered per session/conversation id. You can also bind groups for every session started from a given
+  environment with `AGENT_CRON_GROUP=team` (comma-separated for several; the first is the default).
 - A session can add, change, pause, run or remove only jobs in groups it has bound. Reading (`status`, `list` with
   `group="*"`, `history`) works across groups, but full prompts are shown only for bound groups.
-- Groups keep sessions from stepping on each other. They are not a security boundary: every session runs as the
-  same OS user and can bind any group.
+- Groups keep sessions from stepping on each other. They are not a security boundary: every session runs as the same OS
+  user and can bind any group.
 
 ## Schedules and catch-up
 
-- **Cron:** five fields (`minute hour day month weekday`) or `@hourly`, `@daily`, `@weekly`, `@monthly`,
-  `@yearly`, in an IANA time zone stored with the job (this machine's by default; pass `timezone` to choose).
+- **Cron:** five fields (`minute hour day month weekday`) or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`, in
+  an IANA time zone stored with the job (this machine's by default; pass `timezone` to choose).
 - **One-shot:** `at` as ISO 8601 with an offset, e.g. `2026-12-24T09:00-06:00`. It fires once and is marked finished.
-- **Daylight saving:** a local time that doesn't exist (the hour skipped in spring) is skipped; a local time that
-  happens twice (the hour repeated in autumn) fires once, the first time.
-- **On time** means delivered within 5 minutes of the scheduled time (`CLAUDE_CRON_GRACE`). Anything later
-  (machine asleep, no session running) is **missed**, and the job's catch-up rule decides:
+- **Daylight saving:** a local time that doesn't exist (the hour skipped in spring) is skipped; a local time that happens
+  twice (the hour repeated in autumn) fires once, the first time.
+- **On time** means delivered within 5 minutes of the scheduled time (`AGENT_CRON_GRACE`). Anything later (machine
+  asleep, no session running) is **missed**, and the job's catch-up rule decides:
   - `once`: one prompt for the latest missed occurrence, with a note saying how many were missed and since when;
   - `skip`: nothing is sent; one `skipped` run records the gap; the job waits for its next time.
   - Default: `once` for daily or slower schedules and one-shots, `skip` for anything faster.
 - **Long downtime:** months offline still means at most one catch-up per job, never one per missed minute.
-- **Clock changes:** due times are stored in UTC and checked on wake and every tick. Each occurrence is recorded
-  once, so a clock that steps backwards never repeats one.
-- **Edits** bump the job's revision and cancel its runs that weren't sent yet; a run already sent keeps the revision
-  it was sent with. Pass `expected_revision` to `update` so a change made in the meantime is refused, not overwritten.
+- **Clock changes:** due times are stored in UTC and checked on wake and every tick. Each occurrence is recorded once,
+  so a clock that steps backwards never repeats one.
+- **Edits** bump the job's revision and cancel its runs that weren't sent yet; a run already sent keeps the revision it
+  was sent with. Pass `expected_revision` to `update` so a change made in the meantime is refused, not overwritten.
 - **Pause / resume:** resume continues from the next future time; what was missed while paused isn't sent.
 - **`run_now`** sends a manual run right away and leaves the schedule alone.
 
 ## Delivery and outcomes
 
-Each run goes `pending` (claimed) → `dispatching` (about to write) → `sent`. A run is `sent` once the message has
-been written to the session; that means it reached the session, **not** that the work is done. If the session
-reports back with `report(run_id, status, result)`, the run's `outcome` becomes `ok`, `failed` or `skipped`.
+Each run goes `pending` (claimed) -> `dispatching` (about to write) -> `sent`. A run is `sent` once the message has been
+written to the session; that means it reached the session, **not** that the work is done. If the session reports back
+with `report(run_id, status, result)`, the run's `outcome` becomes `ok`, `failed` or `skipped`.
 
 | state | meaning |
 |---|---|
@@ -123,12 +180,13 @@ reports back with `report(run_id, status, result)`, the run's `outcome` becomes 
 | `dispatching` | being written right now |
 | `sent` | written to the session |
 | `held` / `refused` | the session answered with that status; never sent again |
-| `unknown` | claude-cron failed or died while writing; it may or may not have arrived. Never replayed on its own: `run_now(job, retry_of=run_id)` sends it again on purpose |
+| `unknown` | agent-cron failed or died while writing; it may or may not have arrived. Never replayed on its own: `run_now(job, retry_of=run_id)` sends it again on purpose |
 | `skipped` | a missed occurrence under the `skip` rule |
 | `cancelled` | dropped before sending (the job was edited, paused or removed) |
 | `superseded` | a newer occurrence replaced it before it could be sent |
 
-Only failures known to happen before any byte left (the session's socket missing, connection refused) are retried.
+Only failures known to happen before any byte left (missing socket, connection refused, missing `agentapi` binary, no
+conversation id) are retried.
 
 ## Tools
 
@@ -150,32 +208,32 @@ Only failures known to happen before any byte left (the session's socket missing
 ## Command line
 
 ```
-claude-cron mcp                          the MCP server (what Claude Code runs)
-claude-cron status [--json] [--prompts] [--runs N]
-claude-cron list [--group G] [--json] [--prompts]
-claude-cron history [JOB] [--group G] [--limit N] [--json]
-claude-cron add --group G --name N (--cron EXPR | --at TIME) (--prompt TEXT | --prompt-file F | --prompt-stdin)
-                [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
-claude-cron pause|resume|remove JOB
-claude-cron home
+agent-cron mcp                          the MCP server (started by Claude Code or Antigravity)
+agent-cron status [--json] [--prompts] [--runs N]
+agent-cron list [--group G] [--json] [--prompts]
+agent-cron history [JOB] [--group G] [--limit N] [--json]
+agent-cron add --group G --name N (--cron EXPR | --at TIME) (--prompt TEXT | --prompt-file F | --prompt-stdin)
+               [--tz ZONE] [--catchup once|skip] [--note TEXT] [--meta JSON] [--disabled] [--upsert] [--json]
+agent-cron pause|resume|remove JOB
+agent-cron home
 ```
 
 `add --upsert` makes the job with that group and name exactly what you pass: run it again with the same values and
-nothing changes (`"action": "unchanged"`), change a value and the job is updated (its revision goes up). The CLI
-writes to the store directly; the session that fires the group picks changes up on its next tick.
+nothing changes (`"action": "unchanged"`), change a value and the job is updated (its revision goes up). The CLI writes
+to the store directly; the session that fires the group picks changes up on its next tick.
 
 `status`, `list` and `history` only read. `status` on a machine with no store prints an empty snapshot and creates
 nothing.
 
 ## Status JSON
 
-`claude-cron status --json` prints one document with a schema name. Fields are only added within a schema version;
+`agent-cron status --json` prints one document with a schema name. Fields are only added within a schema version;
 anything else gets a new version. Prompt bodies are left out unless you pass `--prompts`.
 
 ```jsonc
 {
-  "schema": "claude-cron.status/1",
-  "version": "0.1.0",
+  "schema": "agent-cron.status/1",
+  "version": "0.2.0",
   "generated_at": "2026-12-10T15:00:00.000000Z",   // all times are UTC, fixed width
   "home": "...",
   "store": {"path": "...", "exists": true, "schema_version": 1},
@@ -187,7 +245,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
   }],
   "instances": [{
     "id": "...", "pid": 4242, "session": "...", "private_group": "session-0f0e0d0caaaa",
-    "transport": "unix-socket", "transport_ok": true, "version": "0.1.0",
+    "transport": "unix-socket", "transport_ok": true, "version": "0.2.0",  // "unix-socket", "named-pipe", or "agy-agentapi"
     "bound": ["session-0f0e0d0caaaa", "team"], "owner_of": ["team"],
     "started_at": "...", "heartbeat_at": "...", "alive": true
   }],
@@ -217,56 +275,64 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
 
 | variable | default | |
 |---|---|---|
-| `CLAUDE_CRON_HOME` | per OS, above | where the store and lock files live |
-| `CLAUDE_CRON_GROUP` | none | named groups to bind at start, comma-separated (the first is the default) |
-| `CLAUDE_CRON_TICK` | `15` | seconds between checks (a job falling due wakes it sooner) |
-| `CLAUDE_CRON_GRACE` | `300` | seconds late that still count as on time |
-| `CLAUDE_CRON_LOG_LEVEL` | `WARNING` | log level (logs go to stderr, which Claude Code keeps in its MCP logs) |
+| `AGENT_CRON_HOME` | per OS, above | where the store and lock files live (fallback: `CLAUDE_CRON_HOME`) |
+| `AGENT_CRON_GROUP` | none | named groups to bind at start, comma-separated; first is default (fallback: `CLAUDE_CRON_GROUP`) |
+| `AGENT_CRON_HOST` | auto | force host transport: `claude` or `agy` (auto-detects Claude socket first, then Antigravity) |
+| `AGENT_CRON_TICK` | `15` | seconds between checks; a job falling due wakes it sooner (fallback: `CLAUDE_CRON_TICK`) |
+| `AGENT_CRON_GRACE` | `300` | seconds late that still count as on time (fallback: `CLAUDE_CRON_GRACE`) |
+| `AGENT_CRON_RETRY` | `30` | seconds before retrying a `NotSent` delivery (fallback: `CLAUDE_CRON_RETRY`) |
+| `AGENT_CRON_LOG_LEVEL` | `WARNING` | log level written to stderr (fallback: `CLAUDE_CRON_LOG_LEVEL`) |
+| `AGY_CONVERSATION_ID` | auto | pin delivery to a specific Antigravity conversation UUID instead of following the parent `agy` process |
+| `AGY_DATA_DIR` | `~/.gemini/antigravity-cli` | Antigravity data directory (`bin/agentapi`, `cache/`, `presence/`) |
+| `AGENTAPI_BIN` | `$AGY_DATA_DIR/bin/agentapi` | path to Antigravity's `agentapi` binary |
 
 ## Limitations
 
-- **Delivery needs a running session.** Prompts are delivered only while some Claude Code session that has bound
-  the job's group is running claude-cron. With none running, due jobs wait and the catch-up rule applies when one
-  starts.
-- **Groups are not security.** They keep sessions from stepping on each other; anything running as your user can
-  read the store and bind any group.
-- **Claude Code's peer protocol is internal.** claude-cron writes to the messaging endpoint Claude Code gives its
-  child processes (`CLAUDE_CODE_MESSAGING_SOCKET`, with `CLAUDE_CODE_MESSAGING_TOKEN`). That protocol is not a
-  public API and a Claude Code release could change it. claude-cron never claims a permission mode to get past an
-  approval hold.
+- **Delivery needs a running session.** Prompts are delivered only while some Claude Code or Antigravity session that
+  has bound the job's group is running `agent-cron`. With none running, due jobs wait and the catch-up rule applies when
+  one starts.
+- **Groups are not security.** They keep sessions from stepping on each other; anything running as your user can read
+  the store and bind any group.
+- **Host delivery APIs are internal.**
+  - In Claude Code, `agent-cron` writes to the local endpoint Claude Code gives its child processes
+    (`CLAUDE_CODE_MESSAGING_SOCKET`, with `CLAUDE_CODE_MESSAGING_TOKEN`). It never claims a permission mode to bypass an
+    approval hold.
+  - In Antigravity, `agent-cron` locates the parent `agy` process's open conversation files (`lsof` on macOS,
+    `/proc/<pid>/fd` on Linux, or `cache/last_conversations.json` and `presence/*.lock`) and runs `agentapi
+    send-message`. Either host could change its internal delivery mechanism in a future release.
 - **Mid-turn delivery.** A prompt arrives as soon as it is due, even while the session is working on something else.
-- **Private groups follow the session id.** Jobs in the private group of a session that's gone keep their schedule
-  but fire only when that session is resumed. Use a named group for anything that should outlive one session.
-- **Windows (best effort).** Delivery writes to the session's named pipe with the token, but status frames
-  (`held`, `refused`) aren't read back on Windows, so those runs show as `sent`. Without a messaging endpoint
-  (`status` says why), jobs stay pending under the catch-up rules. This machine's time zone can't be read on
-  Windows, so pass `timezone` explicitly there (UTC otherwise). The end-to-end delivery path is not yet verified on
-  Windows; the tests run there.
+- **Private groups follow the session/conversation id.** Jobs in a private group keep their schedule but fire only when
+  that session or conversation is active again. Use a named group for anything that should outlive one session.
+- **Windows (best effort).** Claude Code delivery writes to the session's named pipe with the token, but status frames
+  (`held`, `refused`) aren't read back on Windows, so those runs show as `sent`. Antigravity ancestor process inspection
+  is POSIX-only; on Windows set `AGY_CONVERSATION_ID` (and `AGENTAPI_BIN` if needed). This machine's time zone can't be
+  read on Windows, so pass `timezone` explicitly there (UTC otherwise).
 
 ## Verify
 
-After installing, in a new Claude Code session:
+### In Claude Code
 
-1. **It loaded.** `/mcp` lists `claude-cron` as connected. Ask Claude to call claude-cron's `status` tool:
-   `this_session.delivery.available` is `true` and `transport` is `unix-socket` (macOS, Linux).
-   `this_session.session` is the session id (null means Claude Code passed none, and the private group is the
-   shared `default`).
-2. **Delivery without a hold.** Ask Claude to add a job named `verify` with cron `0 0 1 1 *` and the prompt
-   `claude-cron verify: reply with the word OK.`, then call `run_now("verify")`. A message from `claude-cron`
-   starting `[claude-cron session-.../verify run 1, manual, ...]` appears in the conversation, with no approval
-   prompt, and Claude answers OK. `history("verify")` shows the run as `sent`.
-3. **On schedule.** Ask Claude to add a one-shot: `add(name="verify-at", prompt="claude-cron one-shot arrived",
-   at="<two minutes from now, with your UTC offset>")`. It arrives within seconds of that time.
-4. **Mid-turn.** Add a one-shot a minute out, then give Claude a long task. The prompt arrives during the task.
-5. **Report.** Ask Claude to call `report(run_id=1, status="ok", result="verified")`. `claude-cron status --json`
-   (with the CLI installed) shows that run's `outcome` as `ok`.
-6. **After a reconnect and a restart.** Run `/mcp`, reconnect claude-cron, then call `status`: the jobs and any
-   `bind_group` bindings are still there. Quit and `claude --continue`, call `status` again: jobs in named groups
-   are back either way; the private group is the same one if `this_session.session` didn't change.
-7. **Two sessions, one group.** In a second session in another folder, both sessions call `bind_group("verify")`;
-   add an every-minute job there. Only one session receives each minute's prompt (`status` shows the owner). Quit
-   that session: within a tick the other takes over and receives the next one.
-8. **Clean up.** `remove("verify")`, `remove("verify-at")`, remove the every-minute job, and `unbind_group("verify")`.
+1. **It loaded.** `/mcp` lists `agent-cron` as connected. Call `status`: `this_session.delivery.available` is `true` and
+   `transport` is `unix-socket` (macOS, Linux).
+2. **Delivery without a hold.** Add a job named `verify` with cron `0 0 1 1 *` and the prompt
+   `agent-cron verify: reply with the word OK.`, then call `run_now("verify")`. A message from `agent-cron` starting
+   `[agent-cron session-.../verify run 1, manual, ...]` appears with no approval prompt, and Claude answers OK.
+3. **On schedule.** Add a one-shot two minutes out (`add(name="verify-at", ...)`). It arrives within seconds of that
+   time.
+4. **Report.** Call `report(run_id=1, status="ok", result="verified")`. `agent-cron status --json` shows that run's
+   `outcome` as `ok`.
+5. **Cross-agent failover.** Bind `verify` in both a Claude Code session and an Antigravity session, and add an
+   every-minute job there. Only one session receives each minute's prompt (`status` shows the owner). Quit that session:
+   within a tick the other session takes over and receives the next one.
+6. **Clean up.** `remove("verify")`, `remove("verify-at")`, remove the every-minute job, and `unbind_group("verify")`.
+
+### In Antigravity (`agy`)
+
+1. **It loaded.** Start a new `agy` session and call `status`: `this_session.delivery.available` is `true`, `transport`
+   is `agy-agentapi`, and `conversation_id` matches your active conversation.
+2. **Immediate and scheduled delivery.** Add a job `verify` and call `run_now("verify")`, then schedule a one-shot a
+   minute out. Both prompts arrive reactively via `agentapi send-message` with the `[agent-cron ...]` header.
+3. **Clean up.** `remove("verify")` and any test one-shots.
 
 ## Development
 
@@ -275,8 +341,8 @@ uv sync
 uv run pytest
 ```
 
-The tests use an injectable clock, real child processes for the lock and failover cases, a fake session socket
-for delivery, and real stdio MCP calls.
+The tests use an injectable clock, real child processes for the lock and failover cases, a fake Claude Code session
+socket, a fake `agentapi` executable for Antigravity, and real stdio MCP calls.
 
 ## License
 

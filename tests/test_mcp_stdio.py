@@ -47,7 +47,7 @@ class ToolFailed(Exception):
 
 
 def run_session(env: dict, body):
-    params = StdioServerParameters(command=sys.executable, args=["-m", "claude_cron", "mcp"], env=env)
+    params = StdioServerParameters(command=sys.executable, args=["-m", "agent_cron", "mcp"], env=env)
 
     async def main():
         async with stdio_client(params) as (r, w):
@@ -62,9 +62,9 @@ def run_session(env: dict, body):
 def env(tmp_path):
     clock = tmp_path / "clock.txt"
     set_clock(clock, datetime.fromisoformat("2026-12-10T08:59:58+00:00"))
-    return {"CLAUDE_CRON_HOME": str(tmp_path / "home"), "CLAUDE_CRON_TICK": "0.1",
+    return {"AGENT_CRON_HOME": str(tmp_path / "home"), "AGENT_CRON_TICK": "0.1",
             "CLAUDE_CODE_SESSION_ID": "0f0e0d0c-aaaa-bbbb-cccc-1234567890ab",
-            "CLAUDE_CRON_TEST_CLOCK_FILE": str(clock)}
+            "AGENT_CRON_TEST_CLOCK_FILE": str(clock)}
 
 
 def test_tools_end_to_end(env, tmp_path, short_dir):
@@ -114,7 +114,7 @@ def test_tools_end_to_end(env, tmp_path, short_dir):
         if HAS_UNIX:
             assert run["state"] == "sent"
             assert peer.wait(1)
-            assert peer.bodies()[0].startswith("[claude-cron team/weekly run ")
+            assert peer.bodies()[0].startswith("[agent-cron team/weekly run ")
             assert "Weekly sum-up, v2." in peer.bodies()[0]
             assert peer.tokens == ["tok"]
         else:
@@ -132,9 +132,9 @@ def test_tools_end_to_end(env, tmp_path, short_dir):
 
         if HAS_UNIX:
             # The server's own engine fires a scheduled job once the (test) clock reaches it
-            set_clock(Path(env["CLAUDE_CRON_TEST_CLOCK_FILE"]), datetime.fromisoformat("2026-12-10T09:00:01+00:00"))
+            set_clock(Path(env["AGENT_CRON_TEST_CLOCK_FILE"]), datetime.fromisoformat("2026-12-10T09:00:01+00:00"))
             assert await anyio.to_thread.run_sync(peer.wait, 2, 5.0)
-            assert peer.bodies()[1].startswith("[claude-cron session-0f0e0d0caaaa/daily run ")
+            assert peer.bodies()[1].startswith("[agent-cron session-0f0e0d0caaaa/daily run ")
             assert peer.bodies()[1].split("\n\n", 1)[1].startswith("Morning check.\nAll of it.\n")
 
         await c.call("unbind_group", name="team")
@@ -149,7 +149,7 @@ def test_tools_end_to_end(env, tmp_path, short_dir):
         removed = await c.call("remove", job="daily")
         assert removed["removed"]["name"] == "daily"
         st = await c.call("status", runs=5)
-        assert st["schema"] == "claude-cron.status/1"
+        assert st["schema"] == "agent-cron.status/1"
         return True
 
     try:
@@ -178,5 +178,13 @@ def test_env_group_is_bound_and_default(env):
         job = await c.call("add", name="j", prompt="p", cron="0 9 * * *", timezone="UTC")
         return job, (await c.call("status"))["this_session"]
 
-    job, me = run_session({**env, "CLAUDE_CRON_GROUP": "Ops,extra"}, body)
+    job, me = run_session({**env, "AGENT_CRON_GROUP": "Ops,extra"}, body)
     assert job["group"] == "ops" and me["bound"]["ops"] == me["bound"]["extra"] == "env" and me["default_group"] == "ops"
+
+
+def test_legacy_claude_cron_group_env_still_works(env):
+    async def body(s, c):
+        return (await c.call("status"))["this_session"]
+
+    me = run_session({**env, "CLAUDE_CRON_GROUP": "legacy"}, body)
+    assert me["bound"]["legacy"] == "env" and me["default_group"] == "legacy"

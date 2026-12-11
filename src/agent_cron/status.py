@@ -1,6 +1,6 @@
-"""The status snapshot: one versioned JSON document for dashboards (`claude-cron status --json`) and the status tool.
+"""The status snapshot: one versioned JSON document for dashboards (`agent-cron status --json`) and the status tool.
 
-Schema "claude-cron.status/1" (fields are only ever added within a schema version):
+Schema "agent-cron.status/1" (fields are only ever added within a schema version):
 
     schema, version, generated_at, home
     store:      {path, exists, schema_version}
@@ -27,7 +27,7 @@ from . import __version__, paths
 from .clock import iso, parse_iso
 from .store import NotFound, Store
 
-SCHEMA = "claude-cron.status/1"
+SCHEMA = "agent-cron.status/1"
 ALIVE_SECONDS = 90.0
 
 
@@ -43,7 +43,7 @@ def empty(home: Path, now: datetime) -> dict:
         "schema": SCHEMA, "version": __version__, "generated_at": iso(now), "home": str(home),
         "store": {"path": str(paths.db_path(home)), "exists": False, "schema_version": None},
         "delivery": {"available": False, "live_instances": 0,
-                     "reason": "no claude-cron store yet: no session has started the server"},
+                     "reason": "no agent-cron store yet: no session has started the server"},
         "groups": [], "instances": [], "jobs": [], "runs": [],
     }
 
@@ -97,9 +97,9 @@ def build(store: Store, *, include_prompts: bool = False, runs: int = 20, alive_
     if deliverable:
         reason = None
     elif live:
-        reason = "the running claude-cron servers have no messaging endpoint from Claude Code"
+        reason = "the running agent-cron servers have no messaging endpoint from Claude Code or Antigravity"
     else:
-        reason = "no Claude Code session is running claude-cron right now; due jobs wait (catch-up rules apply)"
+        reason = "no Claude Code or Antigravity session is running agent-cron right now; due jobs wait (catch-up rules apply)"
     return {
         "schema": SCHEMA,
         "version": __version__,

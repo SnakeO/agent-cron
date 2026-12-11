@@ -1,7 +1,8 @@
-"""The scheduler that runs inside each claude-cron MCP server.
+"""The scheduler that runs inside each agent-cron MCP server.
 
-Every Claude Code session starts its own claude-cron process. Each one:
-- binds groups: its session's private group, any named in CLAUDE_CRON_GROUP, and any bound with bind_group;
+Every Claude Code or Antigravity (agy) session starts its own agent-cron process. Each one:
+- binds groups: its session's private group, any named in AGENT_CRON_GROUP (or CLAUDE_CRON_GROUP), and any bound
+  with bind_group;
 - for each bound group, tries an exclusive, non-blocking OS lock. The holder is the group's one firer and delivers
   into its own parent session; the others stand by and take over when the holder exits (the OS frees the lock even
   on a crash);
@@ -35,8 +36,10 @@ from .transport import MaybeSent, NotSent, StatusFrame, Transport
 
 log = logging.getLogger(__name__)
 
-GROUP_ENV = "CLAUDE_CRON_GROUP"
+GROUP_ENV = "AGENT_CRON_GROUP"
+LEGACY_GROUP_ENV = "CLAUDE_CRON_GROUP"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+AGY_SESSION_ENV = "AGY_CONVERSATION_ID"
 DEFAULT_TICK = 15.0
 DEFAULT_GRACE = 300.0  # an occurrence noticed later than this is "missed" and goes by the catch-up rule
 DEFAULT_RETRY = 30.0  # seconds before retrying a delivery that never left this process
@@ -55,17 +58,26 @@ class Identity:
     version: str = __version__
 
 
-def identity_from_env(env: Mapping[str, str] | None = None) -> Identity:
-    """Who this process serves. The private group follows Claude Code's session id when it exposes one
-    ($CLAUDE_CODE_SESSION_ID); without one, sessions share the named group "default"."""
+def identity_from_env(env: Mapping[str, str] | None = None, *, transport: Transport | None = None) -> Identity:
+    """Who this process serves. The private group follows Claude Code's session id ($CLAUDE_CODE_SESSION_ID) or
+    Antigravity's conversation id ($AGY_CONVERSATION_ID or transport.session_id); without one, sessions share the
+    named group "default"."""
     env = os.environ if env is None else env
-    session = (env.get(SESSION_ENV) or "").strip() or None
+    session = (
+        (env.get(SESSION_ENV) or "").strip()
+        or (env.get(AGY_SESSION_ENV) or "").strip()
+        or ((transport.session_id or "").strip() if transport is not None else "")
+        or None
+    )
     if session:
         private = "session-" + (re.sub(r"[^a-z0-9]", "", session.lower())[:12] or "x")
     else:
         private = FALLBACK_GROUP
+    raw_groups = env.get(GROUP_ENV)
+    if not raw_groups:
+        raw_groups = env.get(LEGACY_GROUP_ENV) or ""
     groups = []
-    for part in (env.get(GROUP_ENV) or "").split(","):
+    for part in raw_groups.split(","):
         if part.strip():
             groups.append(check_group(part))
     pid = os.getpid()
@@ -83,9 +95,9 @@ def render(job, run) -> str:
     when = parse_iso(run["scheduled_for"])
     ref = f"{run['grp']}/{run['job_name']}"
     if run["kind"] == "manual":
-        head = f"[claude-cron {ref} run {run['id']}, manual, requested {fmt_local(when, zone)}]"
+        head = f"[agent-cron {ref} run {run['id']}, manual, requested {fmt_local(when, zone)}]"
     else:
-        head = f"[claude-cron {ref} run {run['id']}, scheduled {fmt_local(when, zone)}]"
+        head = f"[agent-cron {ref} run {run['id']}, scheduled {fmt_local(when, zone)}]"
     lines = [head]
     if run["kind"] == "scheduled" and run["missed_from"]:
         n = run["missed_count"] or 0
@@ -104,7 +116,7 @@ def render(job, run) -> str:
     if run["retry_of"]:
         lines.append(f"(A manual retry of run {run['retry_of']}.)")
     lines += ["", job["prompt"], "",
-              f"(Optional, when finished: claude-cron's report tool with run_id={run['id']} and status ok, failed or "
+              f"(Optional, when finished: agent-cron's report tool with run_id={run['id']} and status ok, failed or "
               "skipped records the outcome.)"]
     return "\n".join(lines)
 
@@ -153,7 +165,7 @@ class Engine:
             self.started = True
         self.transport.start_listener(self._on_status)
         if thread:
-            self._thread = threading.Thread(target=self._loop, name="claude-cron-engine", daemon=True)
+            self._thread = threading.Thread(target=self._loop, name="agent-cron-engine", daemon=True)
             self._thread.start()
 
     def stop(self) -> None:

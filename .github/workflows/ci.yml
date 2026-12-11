@@ -26,7 +26,8 @@ jobs:
       - name: CLI smoke test
         shell: bash
         run: |
-          export CLAUDE_CRON_HOME="$RUNNER_TEMP/cc-home"
-          uv run claude-cron status --json
-          uv run claude-cron add --group ci --name hello --cron "0 9 * * *" --tz UTC --prompt "Say hello." --upsert
-          uv run claude-cron status --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['jobs'][0]['ref']=='ci/hello'; assert 'prompt' not in d['jobs'][0]"
+          export AGENT_CRON_HOME="$RUNNER_TEMP/ac-home"
+          uv run agent-cron status --json
+          uv run agent-cron add --group ci --name hello --cron "0 9 * * *" --tz UTC --prompt "Say hello." --upsert
+          uv run agent-cron status --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['schema']=='agent-cron.status/1'; assert d['jobs'][0]['ref']=='ci/hello'; assert 'prompt' not in d['jobs'][0]"
+          uv run claude-cron status --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['jobs'][0]['ref']=='ci/hello'"
