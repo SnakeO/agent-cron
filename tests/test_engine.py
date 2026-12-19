@@ -43,16 +43,15 @@ def test_fires_on_time_once_with_header_and_verbatim_prompt(store, clock, eng):
     assert (r["kind"], r["state"], r["outcome"]) == ("scheduled", "sent", "sent")
 
 
-def test_long_downtime_sends_one_catch_up(store, clock, eng):
+def test_long_downtime_skips_even_with_catchup_once(store, clock, eng):
     add(store, catchup="once")
     clock.set(utc(2027, 4, 9, 12, 0))  # four months later
     eng.tick()
     eng.tick()
-    assert len(eng.transport.sent) == 1
+    assert eng.transport.sent == []
     (r,) = runs(store)
-    assert r["kind"] == "catchup" and r["scheduled_for"] == "2027-04-09T09:00:00.000000Z"
+    assert r["state"] == "skipped" and r["scheduled_for"] == "2027-04-09T09:00:00.000000Z"
     assert r["missed"]["count"] == 121 and not r["missed"]["capped"]
-    assert "Catch-up: 121 scheduled runs were missed" in eng.transport.sent[0][1]
     assert store.get_job(r["job_id"])["next_due"] == "2027-04-10T09:00:00.000000Z"
 
 
@@ -86,15 +85,54 @@ def test_one_shot_fires_once_and_finishes(store, clock, eng):
     assert j["finished"] and j["next_due"] is None
 
 
-def test_late_one_shot_follows_its_catch_up_rule(store, clock, eng):
+def test_expired_one_shots_finish_without_delivery(store, clock, eng):
     store.add_job("team", "late-once", "A", schedule.make(at="2026-12-10T09:00:00Z"))
     store.add_job("team", "late-skip", "B", schedule.make(at="2026-12-10T09:00:00Z"), catchup="skip")
     clock.set(utc(2026, 12, 11, 9, 0))
     eng.tick()
-    assert [b for _, b in eng.transport.sent if "late-once" in b]
-    assert not [b for _, b in eng.transport.sent if "late-skip" in b]
+    assert eng.transport.sent == []
     states = {r["job"]: r["state"] for r in runs(store)}
-    assert states == {"late-once": "sent", "late-skip": "skipped"}
+    assert states == {"late-once": "skipped", "late-skip": "skipped"}
+    assert all(j["finished"] for j in store.list_jobs())
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_hard_deadline_even_with_long_grace(store, clock, over):
+    eng = make_engine(store, groups=["team"], grace=3600)
+    add(store, catchup="once")
+    clock.set(utc(2026, 12, 10, 9, 5, 0, over))
+    eng.tick()
+    assert len(eng.transport.sent) == 1 - over
+    assert runs(store)[0]["state"] == ("skipped" if over else "sent")
+    eng.abandon()
+
+
+def test_expired_backlog_ignores_retry_delay_and_keeps_fresh_manual(store, clock, eng):
+    job = add(store)
+    eng.transport.mode = "notsent"
+    eng.retry = 3600
+    clock.set(utc(2026, 12, 10, 9, 4))
+    eng.tick()
+    eng.run_now(job["id"])
+    clock.advance(seconds=61)
+    eng.tick()
+    assert [r["state"] for r in runs(store)] == ["pending", "skipped"]
+    clock.advance(minutes=4)
+    eng.transport.mode = "ok"
+    store.add_manual_run(job["id"])
+    eng.tick()
+    assert [r["state"] for r in runs(store)] == ["sent", "skipped", "skipped"]
+    assert len(eng.transport.sent) == 1
+
+
+@pytest.mark.parametrize("point", ["claimed", "dispatching", "connected"])
+def test_sleep_before_write_discards_prompt(store, clock, eng, point):
+    add(store)
+    clock.set(utc(2026, 12, 10, 9, 5))
+    eng.hook = lambda event: clock.advance(seconds=1) if event == point else None
+    eng.tick()
+    assert eng.transport.sent == []
+    assert runs(store)[0]["state"] == "skipped"
 
 
 def test_backward_clock_step_never_repeats_an_occurrence(store, clock, eng):
@@ -179,15 +217,21 @@ def test_schedules_older_than_30_days_keep_firing(store, clock, eng):
     assert len(eng.transport.sent) == 45
 
 
-def test_dst_in_the_engine(store, clock, eng):
+@pytest.mark.parametrize("minute", [0, 10])
+def test_dst_in_the_engine(store, clock, eng, minute):
     clock.set(utc(2026, 3, 7, 0, 0))
     store.add_job("team", "spring", "s", schedule.make(cron="30 2 * * *", tz="America/Chicago"))
-    t = utc(2026, 3, 7, 0, 0)
+    # :00/:20/:40 visits ten minutes late; :10/:30/:50 hits both valid occurrences exactly.
+    t = utc(2026, 3, 7, 0, minute)
     while t < utc(2026, 3, 10, 6, 0):
         clock.set(t)
         eng.tick()
         t += timedelta(minutes=20)
     sent = [b.splitlines()[0] for _, b in eng.transport.sent]
+    if minute == 0:
+        assert sent == []
+        assert [r["state"] for r in runs(store)] == ["skipped", "skipped"]
+        return
     assert sent == ["[agent-cron team/spring run 1, scheduled 2026-03-07 02:30 CST]",
                     "[agent-cron team/spring run 2, scheduled 2026-03-09 02:30 CDT]"]
 
@@ -308,10 +352,10 @@ def test_unbinding_mid_run_waits_and_hands_over_without_a_duplicate(home, clock)
     gate, entered = threading.Event(), threading.Event()
 
     class Slow(FakeTransport):
-        def send(self, body, msg_id, hook=None):
+        def send(self, body, msg_id, hook=None, *, window=None):
             entered.set()
             gate.wait(5)
-            return super().send(body, msg_id, hook)
+            return super().send(body, msg_id, hook, window=window)
 
     a = make_engine(Store(home, clock), Slow(), name="a", session="s1", groups=["team"])
     b = make_engine(Store(home, clock), name="b", session="s2", groups=["team"])
@@ -345,7 +389,8 @@ def test_without_delivery_nothing_is_claimed_until_a_session_can_take_it(home, c
     seeing = make_engine(Store(home, clock), name="b", session="s2", groups=["team"])
     seeing.tick()
     (r,) = runs(seeing.store)
-    assert r["kind"] == "catchup" and r["missed"]["count"] == 3
+    assert r["state"] == "skipped" and r["missed"]["count"] == 3
+    assert seeing.transport.sent == []
     seeing.abandon()
 
 

@@ -15,7 +15,7 @@ session as a message.
     to that thread as a new user message.
   - In **Antigravity (`agy`)**, `agent-cron` discovers the parent `agy` process's active `conversationId` and delivers
     reactively via `~/.gemini/antigravity-cli/bin/agentapi send-message --title=agent-cron <conversationId> <body>`.
-- **No expiry.** Jobs live in a SQLite store on disk until you remove them. A schedule set up months ago keeps firing.
+- **Schedules persist, prompts expire.** Jobs live on disk until removed. Unsent prompts expire after five minutes.
 - **Survives restarts.** Close the session, reboot, come back: the jobs are still there, and anything missed while
   nothing was running is handled by a clear catch-up rule instead of a flood or a silent gap.
 - **Shared groups across agents.** Jobs belong to a group. Each session has a private group, and Claude Code, Codex and
@@ -172,12 +172,13 @@ Claude Code and Antigravity accept prompts mid-turn. Codex processes queued mess
 - **One-shot:** `at` as ISO 8601 with an offset, e.g. `2026-12-24T09:00-06:00`. It fires once and is marked finished.
 - **Daylight saving:** a local time that doesn't exist (the hour skipped in spring) is skipped; a local time that happens
   twice (the hour repeated in autumn) fires once, the first time.
-- **On time** means delivered within 5 minutes of the scheduled time (`AGENT_CRON_GRACE`). Anything later (machine
-  asleep, no session running) is **missed**, and the job's catch-up rule decides:
-  - `once`: one prompt for the latest missed occurrence, with a note saying how many were missed and since when;
-  - `skip`: nothing is sent; one `skipped` run records the gap; the job waits for its next time.
-  - Default: `once` for daily or slower schedules and one-shots, `skip` for anything faster.
-- **Long downtime:** months offline still means at most one catch-up per job, never one per missed minute.
+- **Five-minute limit:** only the latest occurrence can be delivered, up to and including 300 seconds after its
+  scheduled time. Older occurrences are skipped, even for `once` and one-shots. Retries, restarts and ownership
+  changes never reset the deadline. Manual runs use their request time.
+- **Shorter grace:** if `AGENT_CRON_GRACE` is below 300 seconds, `skip` drops late occurrences at that earlier
+  cutoff; `once` can still send the latest one within five minutes. Larger settings cannot extend the limit.
+- **Host queues:** the deadline applies until handoff. A prompt already accepted by a host, including `codex queue`,
+  cannot be recalled by agent-cron and may be processed later.
 - **Clock changes:** due times are stored in UTC and checked on wake and every tick. Each occurrence is recorded once,
   so a clock that steps backwards never repeats one.
 - **Edits** bump the job's revision and cancel its runs that weren't sent yet; a run already sent keeps the revision it
@@ -194,12 +195,12 @@ with `report(run_id, status, result)`, the run's `outcome` becomes `ok`, `failed
 
 | state | meaning |
 |---|---|
-| `pending` | claimed, nothing written yet (retried until it can be sent, or replaced by a newer occurrence) |
+| `pending` | claimed, nothing written yet (retried until sent, superseded or expired) |
 | `dispatching` | being written right now |
 | `sent` | written to the session |
 | `held` / `refused` | the session answered with that status; never sent again |
 | `unknown` | agent-cron failed or died while writing; it may or may not have arrived. Never replayed on its own: `run_now(job, retry_of=run_id)` sends it again on purpose |
-| `skipped` | a missed occurrence under the `skip` rule |
+| `skipped` | missed or expired before delivery |
 | `cancelled` | dropped before sending (the job was edited, paused or removed) |
 | `superseded` | a newer occurrence replaced it before it could be sent |
 
@@ -342,7 +343,7 @@ anything else gets a new version. Prompt bodies are left out unless you pass `--
 | `AGENT_CRON_GROUP` | none | named groups to bind at start, comma-separated; first is default (fallback: `CLAUDE_CRON_GROUP`) |
 | `AGENT_CRON_HOST` | auto | select `claude`, `agy`, or `codex`; set `codex` in the Codex MCP registration |
 | `AGENT_CRON_TICK` | `15` | seconds between checks; a job falling due wakes it sooner (fallback: `CLAUDE_CRON_TICK`) |
-| `AGENT_CRON_GRACE` | `300` | seconds late that still count as on time (fallback: `CLAUDE_CRON_GRACE`) |
+| `AGENT_CRON_GRACE` | `300` | seconds late that still count as on time, capped at 300 (fallback: `CLAUDE_CRON_GRACE`) |
 | `AGENT_CRON_RETRY` | `30` | seconds before retrying a `NotSent` delivery (fallback: `CLAUDE_CRON_RETRY`) |
 | `AGENT_CRON_LOG_LEVEL` | `WARNING` | log level written to stderr (fallback: `CLAUDE_CRON_LOG_LEVEL`) |
 | `AGY_CONVERSATION_ID` | auto | pin delivery to a specific Antigravity conversation UUID instead of following the parent `agy` process |

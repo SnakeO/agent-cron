@@ -35,8 +35,8 @@ group. Only groups this session has bound can be changed from here; status shows
 is kept: revisions(job) shows what it said at each revision, who changed it and when.
 
 Schedules are five-field cron in an IANA time zone (this machine's by default), or a one-shot ISO 8601 time with an
-offset. Catch-up: "once" sends one prompt for the latest missed occurrence; "skip" records the gap and waits for the
-next one (default: once for daily or slower, skip for faster).
+offset. Unsent prompts expire five minutes after the scheduled time or manual request, even with catch-up "once".
+Expired runs are recorded as skipped. Only the latest occurrence can be delivered after downtime.
 """
 
 

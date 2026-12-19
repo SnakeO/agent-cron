@@ -17,7 +17,7 @@ Run states:
     held         the session is holding it for its user's approval (never re-sent)
     refused      the session refused it
     unknown      the process failed while writing: it may or may not have arrived (never replayed on its own)
-    skipped      a missed occurrence recorded under the "skip" catch-up rule
+    skipped      a missed occurrence or an unsent run past its delivery deadline
     cancelled    dropped before sending (the job was edited, paused or removed)
     superseded   a newer occurrence of the same job replaced it before it could be sent
 """
@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import paths
-from .clock import Clock, SystemClock, iso, parse_iso
+from .clock import MAX_AGE, Clock, SystemClock, iso, parse_iso
 from .schedule import Schedule, ScheduleError, check_group, check_name, default_catchup, next_after
 
 SCHEMA_VERSION = 2  # the layout this code writes (meta "layout_version"); status reports it as schema_version
@@ -785,8 +785,10 @@ class Store:
         """Claim one occurrence and move the job on, in one transaction. Returns the new run's id (state
         "pending", or "skipped" for kind "skipped"); None when the occurrence was already recorded or the job
         changed since `job_row` was read (nothing is claimed then, and a changed job is left alone)."""
-        now = self.now()
         with self.tx() as conn:
+            now = self.now()
+            if now > scheduled_for + MAX_AGE:
+                kind = "skipped"
             cur_row = self.job_row(job_row["id"], conn)
             if cur_row is None or cur_row["revision"] != job_row["revision"] or not cur_row["enabled"] \
                     or cur_row["next_due"] != job_row["next_due"] or cur_row["finished"]:
@@ -844,6 +846,13 @@ class Store:
         if row is None:
             raise NotFound(f"no run {run_id}")
         return run_dict(row)
+
+    def expire_pending(self, run_id: int) -> None:
+        with self.tx() as conn:
+            now = self.now()
+            conn.execute("UPDATE runs SET state = 'skipped', last_error = 'delivery window exceeded five minutes', "
+                         "updated_at = ? WHERE id = ? AND state = 'pending' AND scheduled_for < ?",
+                         (iso(now), run_id, iso(now - MAX_AGE)))
 
     def pending_runs(self, group: str) -> list:
         with self.read() as conn:

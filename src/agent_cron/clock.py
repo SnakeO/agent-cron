@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 UTC = timezone.utc
+MAX_AGE = timedelta(minutes=5)
 
 
 class Clock:
@@ -21,6 +22,20 @@ class Clock:
             time.sleep(max(0.0, seconds))
             return False
         return event.wait(max(0.0, seconds))
+
+
+class Expired(Exception):
+    """The delivery deadline passed before any bytes were written."""
+
+
+class DeliveryWindow:
+    def __init__(self, clock: Clock, scheduled_for: datetime):
+        self.clock = clock
+        self.deadline = scheduled_for + MAX_AGE
+
+    def check(self) -> None:
+        if self.clock.now() > self.deadline:
+            raise Expired("delivery window exceeded five minutes")
 
 
 class SystemClock(Clock):

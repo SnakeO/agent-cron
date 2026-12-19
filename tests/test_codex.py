@@ -82,5 +82,14 @@ def test_codex_threads_over_stdio(tmp_path):
         assert scheduled[:4] == ["queue", "--thread", FIRST, "--message"]
         assert "scheduled 2026-12-10 09:00 UTC" in scheduled[4]
         assert "First thread.\nSecond line." in scheduled[4]
+        set_clock(clock, datetime.fromisoformat("2026-12-10T10:05:01+00:00"))
+        with anyio.fail_after(10):
+            while True:
+                history = (await call("history", b, job="ping"))["runs"]
+                if history[0]["kind"] != "manual":
+                    break
+                await anyio.sleep(0.05)
+        assert history[0]["state"] == "skipped"
+        assert len(calls.read_text().splitlines()) == 2
 
     run_session(env, body)

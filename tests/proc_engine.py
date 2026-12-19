@@ -23,10 +23,12 @@ class FileTransport(Transport):
         self.out = out
         self.available = True
 
-    def send(self, body, msg_id, hook=None):
+    def send(self, body, msg_id, hook=None, *, window=None):
         line = json.dumps({"pid": os.getpid(), "msg_id": msg_id, "head": body.splitlines()[0]}) + "\n"
         fd = os.open(self.out, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
+            if window:
+                window.check()
             os.write(fd, line.encode())
         finally:
             os.close(fd)

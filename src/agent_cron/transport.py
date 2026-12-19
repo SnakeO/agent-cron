@@ -33,6 +33,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from .clock import DeliveryWindow
+
 log = logging.getLogger(__name__)
 
 SOCKET_ENV = "CLAUDE_CODE_MESSAGING_SOCKET"
@@ -332,7 +334,8 @@ class Transport:
     listening = False
     session_id: str | None = None
 
-    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+    def send(self, body: str, msg_id: str, hook: Hook | None = None, *,
+             window: DeliveryWindow | None = None) -> list[StatusFrame]:
         raise NotSent(self.reason or "delivery unavailable")
 
     def start_listener(self, on_status: Callable[[StatusFrame], None]) -> None:
@@ -375,7 +378,8 @@ class UnixTransport(Transport):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+    def send(self, body: str, msg_id: str, hook: Hook | None = None, *,
+             window: DeliveryWindow | None = None) -> list[StatusFrame]:
         data = self._frame(body, msg_id, self.token)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -386,6 +390,8 @@ class UnixTransport(Transport):
                 raise NotSent(f"could not connect to the session ({e.__class__.__name__}: {e.strerror or e})") from e
             if hook:
                 hook("connected")
+            if window:
+                window.check()
             try:
                 if hook:
                     half = len(data) // 2
@@ -506,7 +512,8 @@ class PipeTransport(Transport):
         self.reason = "" if self.token else f"{TOKEN_ENV} is not set (Windows pipes require it)"
         self.from_addr = address(rf"\\.\pipe\LOCAL\cc-msg-agent-cron-{os.getpid()}")
 
-    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+    def send(self, body: str, msg_id: str, hook: Hook | None = None, *,
+             window: DeliveryWindow | None = None) -> list[StatusFrame]:
         if not self.available:
             raise NotSent(self.reason)
         data = self._frame(body, msg_id, self.token)
@@ -517,6 +524,8 @@ class PipeTransport(Transport):
         try:
             if hook:
                 hook("connected")
+            if window:
+                window.check()
             try:
                 if hook:
                     half = len(data) // 2
@@ -594,7 +603,8 @@ class AgyTransport(Transport):
             d["conversation_id"] = self.conversation_id
         return d
 
-    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+    def send(self, body: str, msg_id: str, hook: Hook | None = None, *,
+             window: DeliveryWindow | None = None) -> list[StatusFrame]:
         if len(body) > AGY_MAX_CHARS:
             raise NotSent(f"message too large ({len(body)} chars; Antigravity takes up to {AGY_MAX_CHARS})")
         if not (self.agentapi_bin.is_file() and os.access(self.agentapi_bin, os.X_OK)):
@@ -605,6 +615,8 @@ class AgyTransport(Transport):
         if hook:
             hook("connected")
         cmd = [str(self.agentapi_bin), "send-message", f"--title={NAME}", conv_id, body]
+        if window:
+            window.check()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except OSError as e:
@@ -651,9 +663,12 @@ class CodexTransport(Transport):
         if not self.available:
             self.reason = "this Codex CLI does not support codex queue"
 
-    def send(self, body: str, msg_id: str, hook: Hook | None = None) -> list[StatusFrame]:
+    def send(self, body: str, msg_id: str, hook: Hook | None = None, *,
+             window: DeliveryWindow | None = None) -> list[StatusFrame]:
         if not self.available:
             raise NotSent(self.reason)
+        if window:
+            window.check()
         try:
             proc = subprocess.run([self.binary, "queue", "--thread", self.session_id, "--message", body],
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=30)

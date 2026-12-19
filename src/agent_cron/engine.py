@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import __version__, paths
-from .clock import Clock, parse_iso
+from .clock import MAX_AGE, Clock, DeliveryWindow, Expired, parse_iso
 from .locks import FileLock
 from .schedule import check_group, count_between, latest_at_or_before, next_after
 from .store import Store, StoreError, schedule_of
@@ -41,7 +41,7 @@ LEGACY_GROUP_ENV = "CLAUDE_CRON_GROUP"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 AGY_SESSION_ENV = "AGY_CONVERSATION_ID"
 DEFAULT_TICK = 15.0
-DEFAULT_GRACE = 300.0  # an occurrence noticed later than this is "missed" and goes by the catch-up rule
+DEFAULT_GRACE = MAX_AGE.total_seconds()
 DEFAULT_RETRY = 30.0  # seconds before retrying a delivery that never left this process
 FALLBACK_GROUP = "default"
 
@@ -133,7 +133,7 @@ class Engine:
         self.ident = ident
         self.clock = clock or store.clock
         self.tick_seconds = tick
-        self.grace = grace
+        self.grace = min(DEFAULT_GRACE, grace)
         self.retry = retry
         self.hook = hook
         self.bound: dict[str, str] = {}  # group -> how it was bound: private, env, tool
@@ -302,11 +302,14 @@ class Engine:
     def _fire_due(self, group: str) -> None:
         now = self.clock.now()
         for job in self.store.due_jobs(group, now):
+            # A previous delivery may have blocked or the machine may have slept.
+            now = self.clock.now()
             sched = schedule_of(job)
             due = parse_iso(job["next_due"])
             late = (now - due).total_seconds() > self.grace
+            late_kind = "catchup" if job["catchup"] == "once" else "skipped"
             if sched.kind == "once":
-                kind = "scheduled" if not late else ("catchup" if job["catchup"] == "once" else "skipped")
+                kind = "scheduled" if not late else ("skipped" if now > due + MAX_AGE else late_kind)
                 run_id = self.store.claim(job, scheduled_for=due, kind=kind, next_due=None, finished=True,
                                           missed_from=due if late else None, missed_count=1 if late else None)
             else:
@@ -331,7 +334,7 @@ class Engine:
                                               missed_capped=bool(earlier and earlier[1]))
                 else:
                     count, capped = count_between(sched, due, latest)
-                    kind = "catchup" if job["catchup"] == "once" else "skipped"
+                    kind = "skipped" if now > latest + MAX_AGE else late_kind
                     run_id = self.store.claim(job, scheduled_for=latest, kind=kind, next_due=nxt, finished=False,
                                               missed_from=due, missed_count=count, missed_capped=capped)
             if run_id is None:
@@ -344,6 +347,10 @@ class Engine:
     def _dispatch_pending(self, group: str) -> None:
         mono = time.monotonic()
         for run in self.store.pending_runs(group):
+            if self.clock.now() > parse_iso(run["scheduled_for"]) + MAX_AGE:
+                self.store.expire_pending(run["id"])
+                self._retry_at.pop(run["id"], None)
+                continue
             if run["id"] in self._tried or self._retry_at.get(run["id"], 0) > mono:
                 continue
             self.dispatch(run["id"])
@@ -357,6 +364,11 @@ class Engine:
                 return None
             if run["grp"] not in self.owned or run["grp"] not in self.bound:
                 return "pending"  # the group's owner (another session) sends it
+            window = DeliveryWindow(self.clock, parse_iso(run["scheduled_for"]))
+            if self.clock.now() > window.deadline:
+                self.store.expire_pending(run_id)
+                self._retry_at.pop(run_id, None)
+                return "skipped"
             self._tried.add(run_id)
             msg_id = str(uuid.uuid4())
             began = self.store.begin_dispatch(run_id, msg_id, self.ident.instance_id)
@@ -365,8 +377,14 @@ class Engine:
             run, job = began
             self._call_hook("dispatching")
             try:
-                statuses = self.transport.send(render(job, run), msg_id, self.hook)
-            except NotSent as e:
+                body = render(job, run)
+                window.check()
+                statuses = self.transport.send(body, msg_id, self.hook, window=window)
+            except (NotSent, Expired) as e:
+                if isinstance(e, Expired) or self.clock.now() > window.deadline:
+                    self.store.finish_dispatch(run_id, "skipped", "delivery window exceeded five minutes")
+                    self._retry_at.pop(run_id, None)
+                    return "skipped"
                 self.store.finish_dispatch(run_id, "pending", str(e))
                 self._retry_at[run_id] = time.monotonic() + self.retry
                 log.warning("run %s not sent, will retry: %s", run_id, e)

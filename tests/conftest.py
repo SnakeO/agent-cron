@@ -40,12 +40,14 @@ class FakeTransport(Transport):
         self.sent: list[tuple[str, str]] = []
         self.calls = 0
 
-    def send(self, body, msg_id, hook=None):
+    def send(self, body, msg_id, hook=None, *, window=None):
         self.calls += 1
         if self.mode == "notsent":
             raise NotSent("the session's socket isn't there")
         if hook:
             hook("connected")
+        if window:
+            window.check()
         if self.mode == "maybesent":
             raise MaybeSent("connection reset while writing")
         if hook:
