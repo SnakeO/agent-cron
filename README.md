@@ -2,11 +2,11 @@
 
 https://github.com/user-attachments/assets/ee41f751-cd67-45cf-b347-e1bc5cda621e
 
-Scheduled prompts for **Claude Code**, **Codex** and **Antigravity (`agy`)** sessions (formerly `claude-cron`). `agent-cron` is an
+Scheduled prompts for **Claude Code**, **Codex**, **Antigravity (`agy`)** and **Oh My Pi (OMP)** sessions (formerly `claude-cron`). `agent-cron` is an
 MCP server: you give it a cron expression (or a one-shot time) and a prompt, and at that time the prompt arrives in your
 session as a message.
 
-- **Works in Claude Code, Codex and Antigravity (`agy`).** Every session starts its own `agent-cron` MCP server and delivers
+- **Works in Claude Code, Codex, Antigravity (`agy`) and OMP.** Each session can start an `agent-cron` MCP server and deliver
   straight into its parent session:
   - In **Claude Code**, `agent-cron` writes to the session's local peer socket (or named pipe on Windows). Because the
     session started the server itself, prompts arrive without an approval hold. (A cron daemon or LaunchAgent writing to
@@ -15,6 +15,7 @@ session as a message.
     to that thread as a new user message.
   - In **Antigravity (`agy`)**, `agent-cron` discovers the parent `agy` process's active `conversationId` and delivers
     reactively via `~/.gemini/antigravity-cli/bin/agentapi send-message --title=agent-cron <conversationId> <body>`.
+  - In **OMP** on macOS, a login service keeps scheduling for open conversations even when OMP stops idle MCP servers.
 - **Schedules persist, prompts expire.** Jobs live on disk until removed. Unsent prompts expire after five minutes.
 - **Survives restarts.** Close the session, reboot, come back: the jobs are still there, and anything missed while
   nothing was running is handled by a clear catch-up rule instead of a flood or a silent gap.
@@ -99,6 +100,31 @@ Or without installing the CLI first:
 
 Start a new `agy` session and call `status`: `this_session.delivery.transport` should be `"agy-agentapi"` with
 `available: true` and your active `conversation_id`.
+
+### Oh My Pi (OMP) on macOS
+
+Install the CLI in a persistent environment (not a temporary `uvx` environment), then run:
+
+```sh
+agent-cron install-omp
+agent-cron install-omp --check
+agent-cron status
+```
+
+This adds the receiver in `~/.omp/agent/extensions`, the OMP worker and its `mcp.json` entry, and a per-user
+LaunchAgent. Other MCP servers are preserved. Conflicting files are not overwritten. If you already have the
+same receiver and worker from virtual-me, the installer recognizes that installation and reuses its service.
+
+On first installation open a fresh interactive OMP session to load the receiver. Bind the desired groups there.
+The `omp-launchd` standby follows open sessions and their saved bindings. The same group lock lets only one
+worker fire a group. Keep the Mac awake and the receiving conversation open. If the conversation closes,
+the service stays running but cannot deliver to it. Busy sessions still have the five-minute deadline.
+The service does not open terminals, unlock the screen or deliver to unrelated conversations.
+
+To remove the service, run `launchctl bootout gui/$(id -u)/local.vme.omp-agent-cron` and remove
+`~/Library/LaunchAgents/local.vme.omp-agent-cron.plist`. To remove OMP support entirely, also remove the
+`agent-cron` entry from `~/.omp/agent/mcp.json`, `~/.omp/agent/agent-cron.py` and
+`~/.omp/agent/extensions/agent-cron.js` before uninstalling the CLI.
 
 ### Upgrading from `claude-cron`
 
@@ -271,6 +297,7 @@ not recorded" for revisions whose text is gone.
 
 ```
 agent-cron mcp                          the MCP server (started by Claude Code, Codex or Antigravity)
+agent-cron install-omp [--check]          install or verify the macOS OMP login service
 agent-cron status [--json] [--prompts] [--runs N]
 agent-cron list [--group G] [--json] [--prompts]
 agent-cron history [JOB] [--group G] [--limit N] [--json]

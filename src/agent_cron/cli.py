@@ -205,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("mcp", help="run the stdio MCP server (Claude Code, Codex or Antigravity starts this)")
+    s = sub.add_parser("install-omp", help="install the OMP receiver and macOS login service")
+    s.add_argument("--check", action="store_true", help="check installation and launchd state without changes")
     sub.add_parser("home", help="print where the store lives")
     sub.add_parser("version", help="print the version")
 
@@ -257,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "mcp":
             from .server import main as serve
             serve()
+            return 0
+        if a.cmd == "install-omp":
+            from .omp import install
+            install(check=a.check)
             return 0
         if a.cmd == "home":
             print(paths.home())
